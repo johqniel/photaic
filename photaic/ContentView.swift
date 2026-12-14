@@ -1,7 +1,11 @@
 import SwiftUI
+import PhotosUI
 
 struct ContentView: View {
     @StateObject private var engine = MosaicEngine()
+    @State private var selectedItem: PhotosPickerItem? = nil
+    @State private var selectedImage: Image? = nil
+    @State private var selectedImageData: Data? = nil // Speichert die Bilddaten für buildMosaic
 
     // Raster-Layout für unsere Preview-Bilder
     let columns = [GridItem(.adaptive(minimum: 70))]
@@ -13,39 +17,91 @@ struct ContentView: View {
                 .bold()
                 .padding(.top)
 
-            Button(action: {
-                engine.startAnalysis()
-            }) {
-              Text("Selbstportät auswählen")
-                .padding()
-                .frame(maxWidth: 200)
-                .background()
-                .foregroundColor(.white)
-                .cornerRadius(10)
+            PhotosPicker(
+                selection: $selectedItem,
+                matching: .images,
+                photoLibrary: .shared()
+            ) {
+                if let selectedImage {
+                    selectedImage
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 200, height: 200)
+                        .clipped()
+                        .cornerRadius(10)
+                } else {
+                    Text("Selbstporträt auswählen")
+                        .padding()
+                        .frame(maxWidth: 200)
+                        .background(Color.blue)
+                        .foregroundColor(.white)
+                        .cornerRadius(10)
+                }
             }
-            
+            .onChange(of: selectedItem) { _, newValue in
+                Task {
+                    if let loadedImage = try? await newValue?.loadTransferable(type: Image.self) {
+                        selectedImage = loadedImage
+                    }
+                    if let data = try? await newValue?.loadTransferable(type: Data.self) {
+                        selectedImageData = data
+                        
+                        // Falls die Galerie schon gescannt wurde, direkt Mosaik bauen
+                        if !engine.galleryFeatures.isEmpty {
+                            engine.generateMosaic(from: data)
+                        }
+                    }
+                }
+            }
 
             Text(engine.statusText)
                 .foregroundColor(.secondary)
 
+            // Action-Buttons nebeneinander oder untereinander
+            HStack(spacing: 12) {
+                Button(action: {
+                    engine.startAnalysis()
+                }) {
+                    Text(engine.isProcessing ? "Analysiere..." : "Galerie-Scan starten")
+                        .padding()
+                        .frame(maxWidth: 200)
+                        .background(engine.isProcessing ? Color.gray : Color.blue)
+                        .foregroundColor(.white)
+                        .cornerRadius(10)
+                }
+                .disabled(engine.isProcessing)
 
-            Button(action: {
-                engine.startAnalysis()
-            }) {
-                Text(engine.isProcessing ? "Analysiere..." : "Galerie-Scan starten")
-                    .padding()
-                    .frame(maxWidth: 200)
-                    .background(engine.isProcessing ? Color.gray : Color.blue)
-                    .foregroundColor(.white)
-                    .cornerRadius(10)
+                // Erscheint, sobald Bild gewählt UND Galerie analysiert wurde
+                if let selectedImageData, !engine.galleryFeatures.isEmpty {
+                    Button(action: {
+                        engine.generateMosaic(from: selectedImageData)
+                    }) {
+                        Text("Mosaik erstellen")
+                            .padding()
+                            .frame(maxWidth: 200)
+                            .background(engine.isProcessing ? Color.gray : Color.green)
+                            .foregroundColor(.white)
+                            .cornerRadius(10)
+                    }
+                    .disabled(engine.isProcessing)
+                }
             }
-            .disabled(engine.isProcessing)
 
-            // --- DIE NEUE VORSCHAU ---
+            // --- FERTIGES MOSAIK ---
+            if let mosaic = engine.mosaicImage {
+                mosaic
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxHeight: 350)
+                    .cornerRadius(12)
+                    .shadow(radius: 5)
+                    .padding(.horizontal)
+            }
+
+            // --- DIE 8x8 VEKTOR-VORSCHAU ---
             if !engine.galleryFeatures.isEmpty {
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 15) {
-                        // Wir zeigen die extrahierten Vektoren an
                         ForEach(engine.galleryFeatures, id: \.assetID) { feature in
                             FeaturePreviewView(feature: feature)
                         }
@@ -58,33 +114,29 @@ struct ContentView: View {
         }
     }
 }
+
 struct FeaturePreviewView: View {
     let feature: ImageFeature
 
     var body: some View {
         VStack(spacing: 0) {
-            // 8 Reihen
             ForEach(0..<8, id: \.self) { row in
                 HStack(spacing: 0) {
-                    // 8 Spalten pro Reihe
                     ForEach(0..<8, id: \.self) { col in
                         let index = (row * 8 + col) * 3
 
-                        // Sicherheitscheck, ob wir genug Farben haben
                         if index + 2 < feature.featureVector.count {
                             let r = Double(feature.featureVector[index])
                             let g = Double(feature.featureVector[index+1])
                             let b = Double(feature.featureVector[index+2])
 
-                            // Zeichne den einzelnen Pixel
                             Color(red: r, green: g, blue: b)
-                                .frame(width: 8, height: 8) // Jeder Pixel ist 8x8 Punkte groß
+                                .frame(width: 8, height: 8)
                         }
                     }
                 }
             }
         }
-        // Ein kleiner Rand, damit man die Bilder besser voneinander trennen kann
         .border(Color.gray.opacity(0.3), width: 1)
     }
 }
