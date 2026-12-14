@@ -45,7 +45,7 @@ struct ContentView: View {
                     }
                     if let data = try? await newValue?.loadTransferable(type: Data.self) {
                         selectedImageData = data
-                        
+
                         // Falls die Galerie schon gescannt wurde, direkt Mosaik bauen
                         if !engine.galleryFeatures.isEmpty {
                             engine.generateMosaic(from: data)
@@ -57,6 +57,26 @@ struct ContentView: View {
             Text(engine.statusText)
                 .foregroundColor(.secondary)
 
+
+            // Fortschrittsbalken während des Mosaik-Matchings
+            if engine.isProcessing && engine.totalTilesCount > 0 {
+                    VStack(spacing: 4) {
+                        ProgressView(
+                            value: Double(engine.matchedTilesCount),
+                            total: Double(engine.totalTilesCount)
+                        )
+                        .progressViewStyle(.linear)
+                        .frame(maxWidth: 300)
+
+                        let percent = Int((Double(engine.matchedTilesCount) / Double(engine.totalTilesCount)) * 100)
+                        Text("\(engine.matchedTilesCount) von \(engine.totalTilesCount) Kacheln zugeordnet (\(percent)%)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .monospacedDigit() // Verhindert Wackeln der Zahlen beim Hochzählen
+                    }
+                    .padding(.horizontal)
+            }
+            
             // Action-Buttons nebeneinander oder untereinander
             HStack(spacing: 12) {
                 Button(action: {
