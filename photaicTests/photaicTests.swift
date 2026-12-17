@@ -19,6 +19,37 @@ private final class ScoreProgressLog {
 
 struct photaicTests {
 
+    @Test func dynamicPreflightGridMatchesScaledCanvas() {
+        let grid = DynamicMosaic.gridSize(width: 1024, height: 1536, minimumTileSize: 32, maximumTileSize: 256)
+        #expect(grid.rows == 24)
+        #expect(grid.cols == 16)
+    }
+
+    @Test @MainActor func dynamicWorstCaseShortageStopsBeforeMatching() async throws {
+        let context = try #require(CGContext(
+            data: nil, width: 128, height: 128, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let image = try #require(context.makeImage())
+        let ids = (0..<15).map { "photo\($0)" } + ["photo0"]
+        for strategy in UniqueAssignmentStrategy.allCases {
+            let log = ScoreProgressLog()
+            do {
+                _ = try await DynamicMosaic.build(
+                    target: image, assetIDs: ids, sampler: .standard, blackAndWhite: false,
+                    uniqueStrategy: strategy, searchStride: 1, minimumTileSize: 32, maximumTileSize: 64,
+                    outputTileSize: 64
+                ) { _, completed, total, _ in
+                    log.entries.append((1, completed, total))
+                }
+                Issue.record("Expected an insufficient-photos error")
+            } catch UniqueMosaicError.insufficientPhotosForWorstCase(let required, let available) {
+                #expect(required == 16 && available == 15)
+            }
+            #expect(log.entries.isEmpty)
+        }
+    }
+
     @Test func uniqueRankingsMergeBatchesAndKeepOneSamplePerPhoto() async throws {
         let first = (0..<10).map {
             DynamicFeature(assetID: String(format: "photo%02d", $0), sampleIndex: 0, vectorsBySpan: [1: [1]])

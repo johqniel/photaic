@@ -142,16 +142,12 @@ nonisolated enum DynamicMosaic {
               availableSizes.contains(maximumTileSize), minimumTileSize <= maximumTileSize else {
             throw DynamicMosaicError.invalidFeatures
         }
-        let canvasLimit = max(maximumCanvasPixels, maximumTileSize)
-        let scale = min(1.0, Double(canvasLimit) / Double(max(target.width, target.height)))
-        let cols = max(1, Int((Double(target.width) * scale / Double(minimumTileSize)).rounded()))
-        let rows = max(1, Int((Double(target.height) * scale / Double(minimumTileSize)).rounded()))
+        let (rows, cols) = gridSize(width: target.width, height: target.height,
+                                    minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize)
         let spans = spans(minimum: minimumTileSize, maximum: maximumTileSize, rows: rows, cols: cols)
-        if uniqueStrategy != nil, let largest = spans.last {
-            let minimumPhotos = (rows * cols + largest * largest - 1) / (largest * largest)
-            guard assetIDs.count >= minimumPhotos else {
-                throw UniqueMosaicError.insufficientPhotos(required: minimumPhotos, available: assetIDs.count)
-            }
+        let photoCount = Set(assetIDs).count
+        if uniqueStrategy != nil, photoCount < rows * cols {
+            throw UniqueMosaicError.insufficientPhotosForWorstCase(required: rows * cols, available: photoCount)
         }
         let width = cols * baseFeatureDim
         let height = rows * baseFeatureDim
@@ -315,6 +311,15 @@ nonisolated enum DynamicMosaic {
         availableSizes.filter {
             $0 >= minimum && $0 <= maximum && $0 / minimum <= min(rows, cols)
         }.map { $0 / minimum }
+    }
+
+    static func gridSize(width: Int, height: Int, minimumTileSize: Int, maximumTileSize: Int) -> (rows: Int, cols: Int) {
+        let canvasLimit = max(maximumCanvasPixels, maximumTileSize)
+        let scale = min(1.0, Double(canvasLimit) / Double(max(width, height)))
+        return (
+            max(1, Int((Double(height) * scale / Double(minimumTileSize)).rounded())),
+            max(1, Int((Double(width) * scale / Double(minimumTileSize)).rounded()))
+        )
     }
 
     @concurrent

@@ -214,6 +214,36 @@ class MosaicEngine: ObservableObject {
             }
             self.statusText = "Berechne Raster..."
             self.overallProgress = 0.01
+            if uniqueStrategy != nil {
+                let photoCount = Set(self.galleryFeatures.map(\.sampleID.assetID)).count
+                let rows: Int
+                let cols: Int
+                if algorithm == .dynamic {
+                    guard DynamicMosaic.availableSizes.contains(minimumTileSize),
+                          DynamicMosaic.availableSizes.contains(maximumTileSize),
+                          minimumTileSize <= maximumTileSize else {
+                        self.reportMosaicError(DynamicMosaicError.invalidFeatures)
+                        self.isProcessing = false
+                        return
+                    }
+                    (rows, cols) = DynamicMosaic.gridSize(
+                        width: matchingTarget.width, height: matchingTarget.height,
+                        minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize
+                    )
+                } else {
+                    rows = matchingTarget.height / 8
+                    cols = matchingTarget.width / 8
+                }
+                let required = rows * cols
+                if photoCount < required {
+                    self.isProcessing = false
+                    let error = algorithm == .dynamic
+                        ? UniqueMosaicError.insufficientPhotosForWorstCase(required: required, available: photoCount)
+                        : UniqueMosaicError.insufficientPhotos(required: required, available: photoCount)
+                    self.reportMosaicError(error)
+                    return
+                }
+            }
             if algorithm == .dynamic {
                 do {
                     let result = try await DynamicMosaic.build(

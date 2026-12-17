@@ -9,11 +9,14 @@ nonisolated enum UniqueAssignmentStrategy: String, CaseIterable, Sendable {
 
 nonisolated enum UniqueMosaicError: LocalizedError {
     case insufficientPhotos(required: Int, available: Int)
+    case insufficientPhotosForWorstCase(required: Int, available: Int)
 
     var errorDescription: String? {
         switch self {
         case let .insufficientPhotos(required, available):
             return "Für die aktuelle Kachelplanung werden mindestens \(required) verschiedene Fotos benötigt; \(available) sind verfügbar. Bitte mehr Fotos scannen oder die Kachelgrößen ändern."
+        case let .insufficientPhotosForWorstCase(required, available):
+            return "Für das dynamische Mosaik werden im ungünstigsten Fall \(required) verschiedene Fotos benötigt; \(available) sind verfügbar. Bitte mehr Fotos scannen oder eine größere kleinste Kachel wählen."
         }
     }
 }

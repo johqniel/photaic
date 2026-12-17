@@ -32,7 +32,7 @@
             endingColumnNumber = "9223372036854775807"
             startingLineNumber = "304"
             endingLineNumber = "304"
-            landmarkName = "buildMosaic(targetImage:analysis:sampler:blackAndWhite:uniqueStrategy:outputTileSize:)"
+            landmarkName = "prepareTarget(from:algorithm:maximumTileSize:blackAndWhite:)"
             landmarkType = "7">
          </BreakpointContent>
       </BreakpointProxy>
