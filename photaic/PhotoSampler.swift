@@ -36,10 +36,27 @@ nonisolated enum PhotoSampler {
         )
     }
 
-    static func sample(_ image: CGImage, mode: PhotoSamplerMode, index: Int) -> CGImage? {
-        if mode == .standard { return index == 0 ? image : nil }
-        guard let rect = cropRect(width: image.width, height: image.height, index: index) else { return nil }
-        return image.cropping(to: rect)
+    static func sample(_ image: CGImage, mode: PhotoSamplerMode, index: Int, blackAndWhite: Bool = false) -> CGImage? {
+        let cropped: CGImage?
+        if mode == .standard {
+            cropped = index == 0 ? image : nil
+        } else if let rect = cropRect(width: image.width, height: image.height, index: index) {
+            cropped = image.cropping(to: rect)
+        } else {
+            cropped = nil
+        }
+        guard let cropped else { return nil }
+        return blackAndWhite ? grayscale(cropped) : cropped
+    }
+
+    static func grayscale(_ image: CGImage) -> CGImage? {
+        guard let context = CGContext(
+            data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return context.makeImage()
     }
 
     static func load(asset: PHAsset, mode: PhotoSamplerMode, sampleSize: Int, fast: Bool = false) -> CGImage? {

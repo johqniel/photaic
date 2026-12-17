@@ -85,6 +85,7 @@ nonisolated enum DynamicMosaic {
         target: CGImage,
         assetIDs: [String],
         sampler: PhotoSamplerMode,
+        blackAndWhite: Bool,
         minimumTileSize: Int,
         maximumTileSize: Int,
         outputTileSize: Int,
@@ -124,7 +125,9 @@ nonisolated enum DynamicMosaic {
                         throw DynamicMosaicError.photoUnavailable
                     }
                     return try (0..<sampler.sampleCount).map { sampleIndex in
-                        guard let crop = PhotoSampler.sample(image, mode: sampler, index: sampleIndex) else {
+                        guard let crop = PhotoSampler.sample(
+                            image, mode: sampler, index: sampleIndex, blackAndWhite: blackAndWhite
+                        ) else {
                             throw DynamicMosaicError.invalidFeatures
                         }
                         var vectors: [Int: [Float]] = [:]
@@ -168,7 +171,7 @@ nonisolated enum DynamicMosaic {
                 throw DynamicMosaicError.photoUnavailable
             }
             for id in ids {
-                guard let crop = PhotoSampler.sample(image, mode: sampler, index: id.index) else {
+                guard let crop = PhotoSampler.sample(image, mode: sampler, index: id.index, blackAndWhite: blackAndWhite) else {
                     throw DynamicMosaicError.photoUnavailable
                 }
                 images[id] = crop

@@ -20,6 +20,7 @@ nonisolated struct ImageFeature: Sendable {
 nonisolated struct PhotoScanSettings: Equatable, Sendable {
     let photoLimit: Int
     let sampler: PhotoSamplerMode
+    let blackAndWhite: Bool
 }
 
 enum MosaicAlgorithm {
@@ -103,7 +104,9 @@ class MosaicEngine: ObservableObject {
                     return []
                 }
                 return (0..<settings.sampler.sampleCount).compactMap { index in
-                    guard let crop = PhotoSampler.sample(image, mode: settings.sampler, index: index) else { return nil }
+                    guard let crop = PhotoSampler.sample(
+                        image, mode: settings.sampler, index: index, blackAndWhite: settings.blackAndWhite
+                    ) else { return nil }
                     let vector = Self.extractPixels(from: crop)
                     guard vector.count == 192 else { return nil }
                     return ImageFeature(sampleID: PhotoSampleID(assetID: asset.localIdentifier, index: index), featureVector: vector)
@@ -206,12 +209,26 @@ class MosaicEngine: ObservableObject {
         totalTilesCount = 0
 
         Task {
+            let matchingTarget: CGImage
+            if scanSettings.blackAndWhite {
+                guard let grayscaleTarget = await Task.detached(priority: .userInitiated, operation: {
+                    PhotoSampler.grayscale(targetCGImage)
+                }).value else {
+                    self.statusText = "Das Zielbild konnte nicht in Schwarz-Weiß umgewandelt werden."
+                    self.isProcessing = false
+                    return
+                }
+                matchingTarget = grayscaleTarget
+            } else {
+                matchingTarget = targetCGImage
+            }
             if algorithm == .dynamic {
                 do {
                     let result = try await DynamicMosaic.build(
-                        target: targetCGImage,
+                        target: matchingTarget,
                         assetIDs: Array(Set(self.galleryFeatures.map(\.sampleID.assetID))),
                         sampler: scanSettings.sampler,
+                        blackAndWhite: scanSettings.blackAndWhite,
                         minimumTileSize: minimumTileSize,
                         maximumTileSize: maximumTileSize,
                         outputTileSize: outputTileSize
@@ -228,9 +245,10 @@ class MosaicEngine: ObservableObject {
                 self.isProcessing = false
                 return
             }
-            if let finalCGImage = await buildMosaic(targetImage: targetCGImage,
+            if let finalCGImage = await buildMosaic(targetImage: matchingTarget,
                                                     analysis: self.galleryFeatures,
                                                     sampler: scanSettings.sampler,
+                                                    blackAndWhite: scanSettings.blackAndWhite,
                                                     outputTileSize: outputTileSize) {
                 await MainActor.run {
                     self.mosaicImage = finalCGImage
@@ -250,6 +268,7 @@ class MosaicEngine: ObservableObject {
     private func buildMosaic(targetImage: CGImage,
                                analysis: [ImageFeature],
                                sampler: PhotoSamplerMode,
+                               blackAndWhite: Bool,
                                outputTileSize: Int = 64) async -> CGImage? {
           guard !analysis.isEmpty else { return nil }
 
@@ -348,7 +367,9 @@ class MosaicEngine: ObservableObject {
               self.statusText = "Lade \(uniqueAssetIDs.count) einzigartige Kachel-Bilder..."
           }
 
-          let tileImages = loadTileImages(for: Array(uniqueAssetIDs), tileSize: outputTileSize, sampler: sampler)
+          let tileImages = loadTileImages(
+              for: Array(uniqueAssetIDs), tileSize: outputTileSize, sampler: sampler, blackAndWhite: blackAndWhite
+          )
 
           // Phase 3: Gesamtbild zusammensetzen
           print("MOSAIK: \(tileImages.count) Kachel-Bilder geladen. Setze Mosaik zusammen.")
@@ -415,7 +436,8 @@ class MosaicEngine: ObservableObject {
         return bestID
     }
 
-    private func loadTileImages(for sampleIDs: [PhotoSampleID], tileSize: Int, sampler: PhotoSamplerMode) -> [PhotoSampleID: CGImage] {
+    private func loadTileImages(for sampleIDs: [PhotoSampleID], tileSize: Int, sampler: PhotoSamplerMode,
+                                blackAndWhite: Bool) -> [PhotoSampleID: CGImage] {
         var cache: [PhotoSampleID: CGImage] = [:]
         let grouped = Dictionary(grouping: sampleIDs, by: \.assetID)
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: Array(grouped.keys), options: nil)
@@ -425,7 +447,7 @@ class MosaicEngine: ObservableObject {
                 guard let image = PhotoSampler.load(asset: asset, mode: sampler, sampleSize: tileSize),
                       let ids = grouped[asset.localIdentifier] else { return }
                 for id in ids {
-                    if let crop = PhotoSampler.sample(image, mode: sampler, index: id.index) {
+                    if let crop = PhotoSampler.sample(image, mode: sampler, index: id.index, blackAndWhite: blackAndWhite) {
                         cache[id] = crop
                     }
                 }

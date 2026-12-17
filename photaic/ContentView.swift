@@ -15,11 +15,12 @@ struct ContentView: View {
     @State private var algorithm: MosaicAlgorithm = .uniform
     @State private var photoLimit = 1000
     @State private var sampler = PhotoSamplerMode.standard
+    @State private var blackAndWhite = false
     @State private var minimumTileSize = 32
     @State private var maximumTileSize = 256
 
     private var scanSettings: PhotoScanSettings {
-        PhotoScanSettings(photoLimit: photoLimit, sampler: sampler)
+        PhotoScanSettings(photoLimit: photoLimit, sampler: sampler, blackAndWhite: blackAndWhite)
     }
 
     private var hasCurrentScan: Bool {
@@ -50,6 +51,7 @@ struct ContentView: View {
                 if let selectedImage {
                     selectedImage
                         .resizable()
+                        .saturation(blackAndWhite ? 0 : 1)
                         .scaledToFill()
                         .frame(width: 200, height: 200)
                         .clipped()
@@ -99,6 +101,7 @@ struct ContentView: View {
                     Text("Standard").tag(PhotoSamplerMode.standard)
                     Text("Triple (6 Ausschnitte)").tag(PhotoSamplerMode.triple)
                 }
+                Toggle("Zielbild und Fotos in Schwarz-Weiß", isOn: $blackAndWhite)
             }
             .disabled(engine.isProcessing)
             if photoLimit <= 0 {

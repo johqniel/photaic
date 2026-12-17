@@ -127,6 +127,88 @@ struct photaicTests {
         #expect(PhotoSampler.cropRect(width: 1, height: 1, index: 0) == nil)
     }
 
+    @Test func blackAndWhiteIsAppliedToTheSelectedSample() throws {
+        let context = try #require(CGContext(
+            data: nil, width: 20, height: 30, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 20, height: 30))
+        context.setFillColor(red: 0, green: 1, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 10, y: 20, width: 10, height: 10))
+        let image = try #require(context.makeImage())
+
+        for mode in [PhotoSamplerMode.standard, .triple] {
+            let index = mode == .standard ? 0 : 1
+            let color = try #require(PhotoSampler.sample(image, mode: mode, index: index))
+            let gray = try #require(PhotoSampler.sample(image, mode: mode, index: index, blackAndWhite: true))
+            #expect(gray.width == color.width && gray.height == color.height)
+            let colorPixels = try #require(DynamicMosaic.pixels(from: color, width: 1, height: 1))
+            let grayPixels = try #require(DynamicMosaic.pixels(from: gray, width: 1, height: 1))
+            #expect(abs(colorPixels[0] - colorPixels[1]) > 0.1)
+            #expect(abs(grayPixels[0] - grayPixels[1]) < 0.01)
+            #expect(abs(grayPixels[1] - grayPixels[2]) < 0.01)
+        }
+
+        let grayTarget = try #require(PhotoSampler.grayscale(image))
+        let graySample = try #require(PhotoSampler.sample(image, mode: .triple, index: 1, blackAndWhite: true))
+        let targetCrop = try #require(PhotoSampler.sample(grayTarget, mode: .triple, index: 1))
+        let targetPixels = try #require(DynamicMosaic.pixels(from: targetCrop, width: 1, height: 1))
+        let samplePixels = try #require(DynamicMosaic.pixels(from: graySample, width: 1, height: 1))
+        #expect(abs(targetPixels[0] - samplePixels[0]) < 0.01)
+    }
+
+    @Test func blackAndWhiteSamplesMatchAndRenderInGrayscale() async throws {
+        let context = try #require(CGContext(
+            data: nil, width: 20, height: 30, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 20, height: 30))
+        context.setFillColor(red: 0, green: 1, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 10, y: 20, width: 10, height: 10))
+        let image = try #require(context.makeImage())
+        var features: [DynamicFeature] = []
+        var images: [PhotoSampleID: CGImage] = [:]
+        for index in 0..<6 {
+            let crop = try #require(PhotoSampler.sample(image, mode: .triple, index: index, blackAndWhite: true))
+            let vector = try #require(DynamicMosaic.pixels(from: crop, width: 8, height: 8))
+            features.append(DynamicFeature(assetID: "photo", sampleIndex: index, vectorsBySpan: [1: vector]))
+            images[PhotoSampleID(assetID: "photo", index: index)] = crop
+        }
+        let colorTarget = try #require(PhotoSampler.sample(image, mode: .triple, index: 1))
+        let target = try #require(PhotoSampler.grayscale(colorTarget))
+        let vector = try #require(DynamicMosaic.pixels(from: target, width: 8, height: 8))
+        let tiles = try await DynamicMosaic.plan(cells: [vector], rows: 1, cols: 1, features: features) { _, _, _ in }
+        #expect(tiles.count == 1 && tiles[0].sampleIndex == 1)
+        let rendered = try DynamicMosaic.render(tiles: tiles, images: images, rows: 1, cols: 1, tileSize: 8)
+        let pixels = try #require(DynamicMosaic.pixels(from: rendered, width: 1, height: 1))
+        #expect(abs(pixels[0] - pixels[1]) < 0.01 && abs(pixels[1] - pixels[2]) < 0.01)
+    }
+
+    @Test func blackAndWhitePreservesTransparency() throws {
+        let context = try #require(CGContext(
+            data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 0.5)
+        context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
+        let image = try #require(context.makeImage())
+        let gray = try #require(PhotoSampler.grayscale(image))
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let drew = pixel.withUnsafeMutableBytes { bytes in
+            guard let output = CGContext(
+                data: bytes.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            ) else { return false }
+            output.draw(gray, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return true
+        }
+        #expect(drew)
+        #expect((126...129).contains(pixel[3]))
+    }
+
     @Test func batchedMatchingKeepsCorrectPhotoSample() async throws {
         let first = DynamicFeature(assetID: "photo", sampleIndex: 0, vectorsBySpan: [1: [0]])
         let second = DynamicFeature(assetID: "photo", sampleIndex: 5, vectorsBySpan: [1: [1]])
