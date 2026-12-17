@@ -51,8 +51,50 @@ nonisolated struct DynamicMatch: Sendable {
     let sse: Float
 }
 
+nonisolated struct DynamicWorkEstimate: Sendable {
+    let photoCount: Int
+    let spans: [Int]
+    let featureUnits: Double
+    let scoreUnits: [Int: Double]
+    let totalUnitsPerPhoto: Double
+
+    init(photoCount: Int, rows: Int, cols: Int, spans: [Int], stride: Int) {
+        self.photoCount = photoCount
+        self.spans = spans
+        self.featureUnits = spans.reduce(0) { $0 + Double($1 * $1) }
+        self.scoreUnits = Dictionary(uniqueKeysWithValues: spans.map { span in
+            let step = span == 1 ? 1 : stride
+            let windows = ((rows - span) / step + 1) * ((cols - span) / step + 1)
+            return (span, Double(windows) * Double(span * span))
+        })
+        self.totalUnitsPerPhoto = featureUnits + scoreUnits.values.reduce(0, +)
+    }
+
+    func features(batchStart: Int, completed: Int) -> Double {
+        let work = Double(batchStart) * totalUnitsPerPhoto + Double(completed) * featureUnits
+        return fraction(work)
+    }
+
+    func scoring(batchStart: Int, batchSize: Int, span: Int, completed: Int, total: Int) -> Double {
+        func units(for span: Int) -> Double {
+            guard let units = scoreUnits[span] else { preconditionFailure("Unknown tile span") }
+            return units
+        }
+        let previous = spans.prefix { $0 != span }.reduce(0.0) { $0 + units(for: $1) }
+        let current = units(for: span) * Double(completed) / Double(total)
+        let work = Double(batchStart) * totalUnitsPerPhoto
+            + Double(batchSize) * (featureUnits + previous + current)
+        return fraction(work)
+    }
+
+    private func fraction(_ work: Double) -> Double {
+        0.05 + 0.80 * work / (Double(photoCount) * totalUnitsPerPhoto)
+    }
+}
+
 nonisolated enum DynamicMosaicError: LocalizedError {
     case invalidImage
+    case grayscaleFailed
     case photoUnavailable
     case invalidFeatures
     case invalidTiling
@@ -61,6 +103,7 @@ nonisolated enum DynamicMosaicError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidImage: return "Das Zielbild konnte nicht verarbeitet werden."
+        case .grayscaleFailed: return "Das Zielbild konnte nicht in Schwarz-Weiß umgewandelt werden."
         case .photoUnavailable: return "Ein benötigtes Galeriebild konnte nicht geladen werden."
         case .invalidFeatures: return "Die Bildmerkmale konnten nicht berechnet werden."
         case .invalidTiling: return "Das Mosaikraster ist unvollständig oder überlappt."
@@ -79,6 +122,8 @@ nonisolated enum DynamicMosaic {
     static let maximumCanvasPixels = 768
 
     typealias Progress = @MainActor @Sendable (String, Int, Int) -> Void
+    typealias OverallProgress = @MainActor @Sendable (String, Int, Int, Double) -> Void
+    typealias ScoreProgress = @MainActor @Sendable (Int, String, Int, Int) -> Void
 
     @concurrent
     static func build(
@@ -86,12 +131,14 @@ nonisolated enum DynamicMosaic {
         assetIDs: [String],
         sampler: PhotoSamplerMode,
         blackAndWhite: Bool,
+        uniqueStrategy: UniqueAssignmentStrategy?,
+        searchStride: Int,
         minimumTileSize: Int,
         maximumTileSize: Int,
         outputTileSize: Int,
-        progress: @escaping Progress
+        progress: @escaping OverallProgress
     ) async throws -> CGImage {
-        guard !assetIDs.isEmpty, outputTileSize > 0, availableSizes.contains(minimumTileSize),
+        guard !assetIDs.isEmpty, outputTileSize > 0, (1...2).contains(searchStride), availableSizes.contains(minimumTileSize),
               availableSizes.contains(maximumTileSize), minimumTileSize <= maximumTileSize else {
             throw DynamicMosaicError.invalidFeatures
         }
@@ -100,6 +147,12 @@ nonisolated enum DynamicMosaic {
         let cols = max(1, Int((Double(target.width) * scale / Double(minimumTileSize)).rounded()))
         let rows = max(1, Int((Double(target.height) * scale / Double(minimumTileSize)).rounded()))
         let spans = spans(minimum: minimumTileSize, maximum: maximumTileSize, rows: rows, cols: cols)
+        if uniqueStrategy != nil, let largest = spans.last {
+            let minimumPhotos = (rows * cols + largest * largest - 1) / (largest * largest)
+            guard assetIDs.count >= minimumPhotos else {
+                throw UniqueMosaicError.insufficientPhotos(required: minimumPhotos, available: assetIDs.count)
+            }
+        }
         let width = cols * baseFeatureDim
         let height = rows * baseFeatureDim
         guard let targetPixels = pixels(from: target, width: width, height: height) else {
@@ -107,15 +160,35 @@ nonisolated enum DynamicMosaic {
         }
         let targetCells = cells(from: targetPixels, cols: cols, rows: rows, cellDim: baseFeatureDim)
 
-        await progress("Berechne Bildmerkmale für mehrere Größen...", 0, assetIDs.count)
+        await progress("Lade Galerie-Daten...", 0, 0, 0.02)
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: assetIDs, options: nil)
         guard assets.count == assetIDs.count else { throw DynamicMosaicError.photoUnavailable }
         let bytesPerPhoto = spans.reduce(0) { $0 + 4 * 3 * baseFeatureDim * baseFeatureDim * $1 * $1 } * sampler.sampleCount
         let batchSize = max(1, min(assets.count, (64 * 1024 * 1024) / bytesPerPhoto))
+        let estimate = DynamicWorkEstimate(
+            photoCount: assets.count, rows: rows, cols: cols, spans: spans,
+            stride: uniqueStrategy == nil ? strideInCells : searchStride
+        )
         var matches: [Int: [DynamicMatch?]] = [:]
+        var uniqueMatches: [Int: [[DynamicMatch]]] = [:]
+        var baseFeatures: [DynamicFeature] = []
+        var cachedSpans: Set<Int> = [1]
+        var cacheBudget = 64 * 1024 * 1024
+        if uniqueStrategy != nil {
+            for span in spans where span > 1 {
+                let perPhoto = 4 * 3 * baseFeatureDim * baseFeatureDim * span * span * sampler.sampleCount
+                if assets.count <= cacheBudget / perPhoto {
+                    cachedSpans.insert(span)
+                    cacheBudget -= perPhoto * assets.count
+                }
+            }
+        }
         for start in stride(from: 0, to: assets.count, by: batchSize) {
             var features: [DynamicFeature] = []
             let end = min(start + batchSize, assets.count)
+            let batchCount = end - start
+            let featureStatus = "Berechne Bildmerkmale: Fotos \(start + 1)–\(end) / \(assets.count)"
+            await progress(featureStatus, 0, batchCount, estimate.features(batchStart: start, completed: 0))
             for index in start..<end {
                 try Task.checkCancellation()
                 let asset = assets.object(at: index)
@@ -142,18 +215,71 @@ nonisolated enum DynamicMosaic {
                     }
                 }
                 features.append(contentsOf: photoFeatures)
+                if uniqueStrategy != nil {
+                    for feature in photoFeatures {
+                        guard let base = feature.vectorsBySpan[1] else { throw DynamicMosaicError.invalidFeatures }
+                        var vectors = [1: base]
+                        for span in cachedSpans where span > 1 {
+                            guard let vector = feature.vectorsBySpan[span] else { throw DynamicMosaicError.invalidFeatures }
+                            vectors[span] = vector
+                        }
+                        baseFeatures.append(DynamicFeature(
+                            assetID: feature.assetID, sampleIndex: feature.sampleIndex, vectorsBySpan: vectors
+                        ))
+                    }
+                }
                 if (index + 1).isMultiple(of: 10) || index + 1 == end {
-                    await progress("Berechne Bildmerkmale...", index + 1, assets.count)
+                    let completed = index + 1 - start
+                    await progress(featureStatus, completed, batchCount,
+                                   estimate.features(batchStart: start, completed: completed))
                 }
             }
-            matches = try await scoreBatch(
-                cells: targetCells, rows: rows, cols: cols, spans: spans, features: features,
-                previous: matches, basePixels: minimumTileSize,
-                batchLabel: "Fotos \(start + 1)–\(end) / \(assets.count)", progress: progress
-            )
+            let report: ScoreProgress = { span, status, completed, total in
+                progress(status, completed, total, estimate.scoring(
+                    batchStart: start, batchSize: batchCount, span: span, completed: completed, total: total
+                ))
+            }
+            if let uniqueStrategy {
+                uniqueMatches = try await UniqueMosaic.scoreBatch(
+                    cells: targetCells, rows: rows, cols: cols, spans: spans, features: features,
+                    previous: uniqueMatches, limit: uniqueStrategy == .ranked ? UniqueMosaic.rankedLimit : 1,
+                    stride: searchStride, basePixels: minimumTileSize,
+                    batchLabel: "Fotos \(start + 1)–\(end) / \(assets.count)", progress: report
+                )
+            } else {
+                matches = try await scoreBatch(
+                    cells: targetCells, rows: rows, cols: cols, spans: spans, features: features,
+                    previous: matches, basePixels: minimumTileSize,
+                    batchLabel: "Fotos \(start + 1)–\(end) / \(assets.count)", progress: report
+                )
+            }
         }
-        let tiles = try await finishPlan(matches: matches, rows: rows, cols: cols, spans: spans, progress: progress)
-        await progress("Lade ausgewählte Bilder...", 0, 0)
+        await progress("Optimiere Kachelanordnung...", 0, 0, 0.85)
+        let tiles: [DynamicTile]
+        if let uniqueStrategy {
+            let cachedFeatures = baseFeatures
+            let availableSpans = cachedSpans
+            tiles = try await UniqueMosaic.dynamicPlan(
+                cells: targetCells, rows: rows, cols: cols, spans: spans, matches: uniqueMatches,
+                baseFeatures: baseFeatures, photoCount: assets.count, strategy: uniqueStrategy, stride: searchStride,
+                findAvailable: { vector, span, used in
+                    if availableSpans.contains(span) {
+                        return UniqueMosaic.topMatches(
+                            vector: vector, span: span, features: cachedFeatures, limit: 1, excluding: used
+                        ).first
+                    }
+                    return try await findAvailableMatch(
+                        vector: vector, span: span, excluding: used, assetIDs: assetIDs,
+                        sampler: sampler, blackAndWhite: blackAndWhite, maxSpan: spans.max() ?? 1
+                    )
+                }, progress: progress
+            )
+        } else {
+            tiles = try await finishPlan(matches: matches, rows: rows, cols: cols, spans: spans) { status, completed, total in
+                progress(status, completed, total, 0.85)
+            }
+        }
+        await progress("Lade ausgewählte Bilder...", 0, 0, 0.90)
         var maxSpans: [PhotoSampleID: Int] = [:]
         for tile in tiles {
             maxSpans[tile.sampleID] = max(maxSpans[tile.sampleID] ?? 0, tile.span)
@@ -177,10 +303,11 @@ nonisolated enum DynamicMosaic {
                 images[id] = crop
             }
             if (index + 1).isMultiple(of: 10) || index + 1 == selected.count {
-                await progress("Lade ausgewählte Bilder...", index + 1, selected.count)
+                await progress("Lade ausgewählte Bilder...", index + 1, selected.count,
+                               0.90 + 0.08 * Double(index + 1) / Double(selected.count))
             }
         }
-        await progress("Setze dynamisches Mosaik zusammen...", 0, 0)
+        await progress("Setze dynamisches Mosaik zusammen...", 0, 0, 0.98)
         return try render(tiles: tiles, images: images, rows: rows, cols: cols, tileSize: outputTileSize)
     }
 
@@ -188,6 +315,39 @@ nonisolated enum DynamicMosaic {
         availableSizes.filter {
             $0 >= minimum && $0 <= maximum && $0 / minimum <= min(rows, cols)
         }.map { $0 / minimum }
+    }
+
+    @concurrent
+    static func findAvailableMatch(
+        vector: [Float], span: Int, excluding: Set<String>, assetIDs: [String],
+        sampler: PhotoSamplerMode, blackAndWhite: Bool, maxSpan: Int
+    ) async throws -> DynamicMatch? {
+        let remainingIDs = assetIDs.filter { !excluding.contains($0) }
+        guard !remainingIDs.isEmpty else { return nil }
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: remainingIDs, options: nil)
+        guard assets.count == remainingIDs.count else { throw DynamicMosaicError.photoUnavailable }
+        var best: [DynamicMatch] = []
+        for index in 0..<assets.count {
+            try Task.checkCancellation()
+            let asset = assets.object(at: index)
+            best = try autoreleasepool {
+                guard let image = PhotoSampler.load(asset: asset, mode: sampler, sampleSize: baseFeatureDim * maxSpan) else {
+                    throw DynamicMosaicError.photoUnavailable
+                }
+                var features: [DynamicFeature] = []
+                for sampleIndex in 0..<sampler.sampleCount {
+                    guard let crop = PhotoSampler.sample(image, mode: sampler, index: sampleIndex, blackAndWhite: blackAndWhite),
+                          let pixels = pixels(from: crop, width: baseFeatureDim * span, height: baseFeatureDim * span) else {
+                        throw DynamicMosaicError.invalidFeatures
+                    }
+                    let cells = cells(from: pixels, cols: span, rows: span, cellDim: baseFeatureDim)
+                    features.append(DynamicFeature(assetID: asset.localIdentifier, sampleIndex: sampleIndex,
+                                                   vectorsBySpan: [span: cells.flatMap { $0 }]))
+                }
+                return UniqueMosaic.topMatches(vector: vector, span: span, features: features, limit: 1, previous: best)
+            }
+        }
+        return best.first
     }
 
     static func pixels(from image: CGImage, width: Int, height: Int) -> [Float]? {
@@ -270,14 +430,16 @@ nonisolated enum DynamicMosaic {
         let spans = tileSpans.filter { $0 <= rows && $0 <= cols }
         let matches = try await scoreBatch(cells: cells, rows: rows, cols: cols, spans: spans,
                                            features: features, previous: [:], basePixels: baseCellPixels,
-                                           batchLabel: "", progress: progress)
+                                           batchLabel: "") { _, status, completed, total in
+            progress(status, completed, total)
+        }
         return try await finishPlan(matches: matches, rows: rows, cols: cols, spans: spans, progress: progress)
     }
 
     @concurrent
     static func scoreBatch(
         cells: [[Float]], rows: Int, cols: Int, spans: [Int], features: [DynamicFeature],
-        previous: [Int: [DynamicMatch?]], basePixels: Int, batchLabel: String, progress: @escaping Progress
+        previous: [Int: [DynamicMatch?]], basePixels: Int, batchLabel: String, progress: @escaping ScoreProgress
     ) async throws -> [Int: [DynamicMatch?]] {
         guard rows > 0, cols > 0, cells.count == rows * cols, !features.isEmpty else {
             throw DynamicMosaicError.invalidFeatures
@@ -290,7 +452,7 @@ nonisolated enum DynamicMosaic {
             var best = previous[span] ?? [DynamicMatch?](repeating: nil, count: count)
             guard best.count == count else { throw DynamicMosaicError.invalidFeatures }
             let status = "Suche Kacheln: \(span * basePixels) px \(batchLabel)"
-            await progress(status, 0, count)
+            await progress(span, status, 0, count)
             try await withThrowingTaskGroup(of: (Int, [DynamicMatch]).self) { group in
                 for (rowIndex, row) in origins.enumerated() {
                     group.addTask {
@@ -314,7 +476,7 @@ nonisolated enum DynamicMosaic {
                         if best[index].map({ match.sse < $0.sse }) ?? true { best[index] = match }
                     }
                     done += columnOrigins.count
-                    await progress(status, done, count)
+                    await progress(span, status, done, count)
                 }
             }
             allMatches[span] = best

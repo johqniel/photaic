@@ -18,6 +18,9 @@ struct ContentView: View {
     @State private var blackAndWhite = false
     @State private var minimumTileSize = 32
     @State private var maximumTileSize = 256
+    @State private var useEachPhotoOnce = false
+    @State private var uniqueStrategy = UniqueAssignmentStrategy.ranked
+    @State private var searchStride = 1
 
     private var scanSettings: PhotoScanSettings {
         PhotoScanSettings(photoLimit: photoLimit, sampler: sampler, blackAndWhite: blackAndWhite)
@@ -77,7 +80,9 @@ struct ContentView: View {
                         // Falls die Galerie schon gescannt wurde, direkt Mosaik bauen
                         if hasCurrentScan {
                             engine.generateMosaic(from: data, algorithm: algorithm,
-                                                  minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize)
+                                                  minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize,
+                                                  uniqueStrategy: useEachPhotoOnce ? uniqueStrategy : nil,
+                                                  searchStride: searchStride)
                         }
                     }
                 }
@@ -89,6 +94,20 @@ struct ContentView: View {
             Picker("Mosaik-Algorithmus", selection: $algorithm) {
                 Text("Gleichmäßiges Raster").tag(MosaicAlgorithm.uniform)
                 Text("Dynamische Größen").tag(MosaicAlgorithm.dynamic)
+            }
+            .disabled(engine.isProcessing)
+
+            VStack {
+                Toggle("Jedes Foto nur einmal verwenden", isOn: $useEachPhotoOnce)
+                if useEachPhotoOnce {
+                    Picker("Zuordnungsalgorithmus", selection: $uniqueStrategy) {
+                        Text("Beste Kandidaten (Top 8)").tag(UniqueAssignmentStrategy.ranked)
+                        Text("Direkte Zuordnung").tag(UniqueAssignmentStrategy.sequential)
+                    }
+                    Text("Verschiedene Ausschnitte desselben Fotos zählen als ein Foto.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
             .disabled(engine.isProcessing)
 
@@ -132,6 +151,13 @@ struct ContentView: View {
                 Text("Kachelgrößen auf der Arbeitsfläche; große Kacheln werden nur verwendet, wenn sie hineinpassen.")
                     .font(.caption)
                     .foregroundColor(.secondary)
+                if useEachPhotoOnce {
+                    Picker("Suchschritt für größere Kacheln", selection: $searchStride) {
+                        Text("1 Zelle").tag(1)
+                        Text("2 Zellen (schneller)").tag(2)
+                    }
+                    .disabled(engine.isProcessing)
+                }
             }
 
             if engine.scanSettings != nil && !hasCurrentScan {
@@ -139,9 +165,17 @@ struct ContentView: View {
                     .font(.caption)
             }
 
-            // Fortschrittsbalken während des Mosaik-Matchings
-            if engine.isProcessing && engine.totalTilesCount > 0 {
-                    VStack(spacing: 4) {
+            if engine.isProcessing {
+                VStack(spacing: 4) {
+                    let overall = min(max(engine.overallProgress, 0), 1)
+                    Text("Gesamtfortschritt (geschätzt): \(Int(overall * 100))%")
+                        .font(.caption)
+                        .monospacedDigit()
+                    ProgressView(value: overall)
+                        .progressViewStyle(.linear)
+                        .frame(maxWidth: 300)
+
+                    if engine.totalTilesCount > 0 {
                         ProgressView(
                             value: Double(engine.matchedTilesCount),
                             total: Double(engine.totalTilesCount)
@@ -150,12 +184,15 @@ struct ContentView: View {
                         .frame(maxWidth: 300)
 
                         let percent = Int((Double(engine.matchedTilesCount) / Double(engine.totalTilesCount)) * 100)
-                        Text("\(engine.matchedTilesCount) von \(engine.totalTilesCount) abgeschlossen (\(percent)%)")
+                        Text("Aktueller Schritt: \(engine.matchedTilesCount) von \(engine.totalTilesCount) (\(percent)%)")
                             .font(.caption)
                             .foregroundColor(.secondary)
-                            .monospacedDigit() // Verhindert Wackeln der Zahlen beim Hochzählen
+                            .monospacedDigit()
+                    } else {
+                        ProgressView()
                     }
-                    .padding(.horizontal)
+                }
+                .padding(.horizontal)
             }
             
             // Action-Buttons nebeneinander oder untereinander
@@ -176,7 +213,9 @@ struct ContentView: View {
                 if let selectedImageData, hasCurrentScan {
                     Button(action: {
                         engine.generateMosaic(from: selectedImageData, algorithm: algorithm,
-                                              minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize)
+                                              minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize,
+                                              uniqueStrategy: useEachPhotoOnce ? uniqueStrategy : nil,
+                                              searchStride: searchStride)
                     }) {
                         Text("Mosaik erstellen")
                             .padding()
@@ -231,6 +270,14 @@ struct ContentView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(exportError)
+        }
+        .alert("Zu wenige Fotos", isPresented: Binding(
+            get: { engine.photoWarning != nil },
+            set: { if !$0 { engine.photoWarning = nil } }
+        )) {
+            Button("OK", role: .cancel) { engine.photoWarning = nil }
+        } message: {
+            Text(engine.photoWarning ?? "")
         }
     }
 }

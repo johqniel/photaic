@@ -23,7 +23,7 @@ nonisolated struct PhotoScanSettings: Equatable, Sendable {
     let blackAndWhite: Bool
 }
 
-enum MosaicAlgorithm {
+nonisolated enum MosaicAlgorithm: Sendable {
     case uniform
     case dynamic
 }
@@ -35,9 +35,11 @@ class MosaicEngine: ObservableObject {
     @Published var galleryFeatures: [ImageFeature] = [] // Hier speichern wir alle Vektoren
     @Published private(set) var scanSettings: PhotoScanSettings?
     @Published var mosaicImage: CGImage? = nil
+    @Published var photoWarning: String?
 
     @Published var matchedTilesCount: Int = 0
     @Published var totalTilesCount: Int = 0
+    @Published var overallProgress: Double = 0
 
     nonisolated private static func isMainThread() -> Bool {
         Thread.isMainThread
@@ -52,6 +54,7 @@ class MosaicEngine: ObservableObject {
         scanSettings = nil
         matchedTilesCount = 0
         totalTilesCount = 0
+        overallProgress = 0
         statusText = "Frage Berechtigung ab..."
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
@@ -78,6 +81,7 @@ class MosaicEngine: ObservableObject {
 
             await MainActor.run {
                 self.scanSettings = photoCount > 0 ? settings : nil
+                if photoCount > 0 { self.overallProgress = 1 }
                 self.statusText = photoCount > 0
                     ? "Fertig! \(photoCount) Fotos, \(self.galleryFeatures.count) Ausschnitte analysiert." +
                         (skipped > 0 ? " \(skipped) Fotos konnten nicht geladen werden." : "")
@@ -89,7 +93,10 @@ class MosaicEngine: ObservableObject {
 
     @concurrent
     private func scanGallery(settings: PhotoScanSettings) async -> (Int, Int) {
-        await MainActor.run { self.statusText = "Lade Galerie-Daten..." }
+        await MainActor.run {
+            self.statusText = "Lade Galerie-Daten..."
+            self.overallProgress = 0.02
+        }
         let fetchOptions = PHFetchOptions()
         fetchOptions.includeAssetSourceTypes = [.typeUserLibrary, .typeCloudShared, .typeiTunesSynced]
         fetchOptions.fetchLimit = settings.photoLimit
@@ -123,6 +130,7 @@ class MosaicEngine: ObservableObject {
                     self.statusText = "Analysiere Fotos: \(i + 1) / \(assets.count)"
                     self.matchedTilesCount = i + 1
                     self.totalTilesCount = assets.count
+                    self.overallProgress = 0.02 + 0.97 * Double(i + 1) / Double(assets.count)
                 }
             }
         }
@@ -134,7 +142,7 @@ class MosaicEngine: ObservableObject {
     }
 
     // 2. Extrahiert die RGB Werte aus einem kleinen Bild in ein Float-Array
-    nonisolated private static func extractPixels(from cgImage: CGImage) -> [Float] {
+    nonisolated static func extractPixels(from cgImage: CGImage) -> [Float] {
         let width = 8
         let height = 8
         let bytesPerPixel = 4 // RGBA
@@ -177,51 +185,35 @@ class MosaicEngine: ObservableObject {
 
     // MARK: - 3. Mosaik-Erstellung starten (aus ContentView aufrufbar mit `Data` vom PhotosPicker)
     func generateMosaic(from targetImageData: Data, outputTileSize: Int = 64, algorithm: MosaicAlgorithm = .uniform,
-                        minimumTileSize: Int = 32, maximumTileSize: Int = 256) {
+                        minimumTileSize: Int = 32, maximumTileSize: Int = 256,
+                        uniqueStrategy: UniqueAssignmentStrategy? = nil, searchStride: Int = 1) {
         guard !galleryFeatures.isEmpty, let scanSettings else {
             statusText = "Bitte zuerst die Galerie analysieren!"
             return
         }
 
-        guard let source = CGImageSourceCreateWithData(targetImageData as CFData, nil) else {
-            statusText = "Zielbild konnte nicht geladen werden."
-            return
-        }
-        let targetCGImage: CGImage?
-        if algorithm == .dynamic {
-            targetCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: max(DynamicMosaic.maximumCanvasPixels, maximumTileSize)
-            ] as CFDictionary)
-        } else {
-            targetCGImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        }
-        guard let targetCGImage else {
-            statusText = "Zielbild konnte nicht geladen werden."
-            return
-        }
-
         isProcessing = true
-        statusText = "Berechne Raster..."
+        photoWarning = nil
+        statusText = "Lade Zielbild..."
 
         matchedTilesCount = 0
         totalTilesCount = 0
+        overallProgress = 0
 
         Task {
             let matchingTarget: CGImage
-            if scanSettings.blackAndWhite {
-                guard let grayscaleTarget = await Task.detached(priority: .userInitiated, operation: {
-                    PhotoSampler.grayscale(targetCGImage)
-                }).value else {
-                    self.statusText = "Das Zielbild konnte nicht in Schwarz-Weiß umgewandelt werden."
-                    self.isProcessing = false
-                    return
-                }
-                matchingTarget = grayscaleTarget
-            } else {
-                matchingTarget = targetCGImage
+            do {
+                matchingTarget = try await Self.prepareTarget(
+                    from: targetImageData, algorithm: algorithm, maximumTileSize: maximumTileSize,
+                    blackAndWhite: scanSettings.blackAndWhite
+                )
+            } catch {
+                self.statusText = error.localizedDescription
+                self.isProcessing = false
+                return
             }
+            self.statusText = "Berechne Raster..."
+            self.overallProgress = 0.01
             if algorithm == .dynamic {
                 do {
                     let result = try await DynamicMosaic.build(
@@ -229,39 +221,74 @@ class MosaicEngine: ObservableObject {
                         assetIDs: Array(Set(self.galleryFeatures.map(\.sampleID.assetID))),
                         sampler: scanSettings.sampler,
                         blackAndWhite: scanSettings.blackAndWhite,
+                        uniqueStrategy: uniqueStrategy,
+                        searchStride: searchStride,
                         minimumTileSize: minimumTileSize,
                         maximumTileSize: maximumTileSize,
                         outputTileSize: outputTileSize
-                    ) { status, completed, total in
+                    ) { status, completed, total, overall in
                         self.statusText = status
                         self.matchedTilesCount = completed
                         self.totalTilesCount = total
+                        self.overallProgress = overall
                     }
                     self.mosaicImage = result
                     self.statusText = "Dynamisches Mosaik fertig!"
+                    self.overallProgress = 1
                 } catch {
-                    self.statusText = "Fehler beim Erstellen des Mosaiks: \(error.localizedDescription)"
+                    self.reportMosaicError(error)
                 }
                 self.isProcessing = false
                 return
             }
-            if let finalCGImage = await buildMosaic(targetImage: matchingTarget,
-                                                    analysis: self.galleryFeatures,
-                                                    sampler: scanSettings.sampler,
-                                                    blackAndWhite: scanSettings.blackAndWhite,
-                                                    outputTileSize: outputTileSize) {
-                await MainActor.run {
+            do {
+                if let finalCGImage = try await buildMosaic(targetImage: matchingTarget,
+                                                            analysis: self.galleryFeatures,
+                                                            sampler: scanSettings.sampler,
+                                                            blackAndWhite: scanSettings.blackAndWhite,
+                                                            uniqueStrategy: uniqueStrategy,
+                                                            outputTileSize: outputTileSize) {
                     self.mosaicImage = finalCGImage
-                    self.statusText = "Mosaik fertig! (\(self.totalTilesCount) Kacheln)"
-                    self.isProcessing = false
-                }
-            } else {
-                await MainActor.run {
+                    let tileCount = (matchingTarget.width / 8) * (matchingTarget.height / 8)
+                    self.statusText = "Mosaik fertig! (\(tileCount) Kacheln)"
+                    self.overallProgress = 1
+                } else {
                     self.statusText = "Fehler beim Erstellen des Mosaiks."
-                    self.isProcessing = false
                 }
+            } catch {
+                self.reportMosaicError(error)
             }
+            self.isProcessing = false
         }
+    }
+
+    private func reportMosaicError(_ error: Error) {
+        statusText = "Fehler beim Erstellen des Mosaiks: \(error.localizedDescription)"
+        if error is UniqueMosaicError { photoWarning = error.localizedDescription }
+    }
+
+    @concurrent
+    private static func prepareTarget(from data: Data, algorithm: MosaicAlgorithm, maximumTileSize: Int,
+                                      blackAndWhite: Bool) async throws -> CGImage {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            throw DynamicMosaicError.invalidImage
+        }
+        let image: CGImage?
+        if algorithm == .dynamic {
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(DynamicMosaic.maximumCanvasPixels, maximumTileSize)
+            ] as CFDictionary)
+        } else {
+            image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        guard let image else { throw DynamicMosaicError.invalidImage }
+        if blackAndWhite {
+            guard let gray = PhotoSampler.grayscale(image) else { throw DynamicMosaicError.grayscaleFailed }
+            return gray
+        }
+        return image
     }
 
     // MARK: - 4. Die eigentliche buildMosaic Logik
@@ -269,7 +296,8 @@ class MosaicEngine: ObservableObject {
                                analysis: [ImageFeature],
                                sampler: PhotoSamplerMode,
                                blackAndWhite: Bool,
-                               outputTileSize: Int = 64) async -> CGImage? {
+                               uniqueStrategy: UniqueAssignmentStrategy?,
+                               outputTileSize: Int = 64) async throws -> CGImage? {
           guard !analysis.isEmpty else { return nil }
 
           let analysisSize = 8
@@ -286,6 +314,7 @@ class MosaicEngine: ObservableObject {
               self.totalTilesCount = totalTiles
               self.matchedTilesCount = 0
               self.statusText = "Suche passende Bilder: 0 / \(totalTiles) (Fortschritt pro Zeile)"
+              self.overallProgress = 0.05
           }
 
           var gridMatches = [[PhotoSampleID?]](repeating: [PhotoSampleID?](repeating: nil, count: cols), count: rows)
@@ -293,6 +322,17 @@ class MosaicEngine: ObservableObject {
           var processedCount = 0
           var lastProgressLog = matchingStart
 
+          if let uniqueStrategy {
+              gridMatches = try await UniqueMosaic.uniformPlan(
+                  target: targetImage, rows: rows, cols: cols, analysis: analysis, strategy: uniqueStrategy
+              ) { status, completed, total, overall in
+                  self.statusText = status
+                  self.matchedTilesCount = completed
+                  self.totalTilesCount = total
+                  self.overallProgress = overall
+              }
+              uniqueAssetIDs = Set(gridMatches.flatMap { $0.compactMap { $0 } })
+          } else {
           print("MOSAIK: Starte \(rows) Aufgaben für das Matching.")
           await withTaskGroup(of: (Int, [PhotoSampleID?], Set<PhotoSampleID>).self) { group in
               for row in 0..<rows {
@@ -357,17 +397,22 @@ class MosaicEngine: ObservableObject {
                   await MainActor.run {
                       self.matchedTilesCount = current
                       self.statusText = "Suche passende Bilder: \(current) / \(totalTiles) (Fortschritt pro Zeile)"
+                      self.overallProgress = 0.05 + 0.80 * Double(current) / Double(totalTiles)
                   }
               }
+          }
           }
 
           // Phase 2: Einzigartige Kacheln in hoher Auflösung laden
           print("MOSAIK: Matching abgeschlossen. Lade \(uniqueAssetIDs.count) einzigartige Kachel-Bilder.")
           await MainActor.run {
               self.statusText = "Lade \(uniqueAssetIDs.count) einzigartige Kachel-Bilder..."
+              self.matchedTilesCount = 0
+              self.totalTilesCount = 0
+              self.overallProgress = 0.85
           }
 
-          let tileImages = loadTileImages(
+          let tileImages = await loadTileImages(
               for: Array(uniqueAssetIDs), tileSize: outputTileSize, sampler: sampler, blackAndWhite: blackAndWhite
           )
 
@@ -375,8 +420,22 @@ class MosaicEngine: ObservableObject {
           print("MOSAIK: \(tileImages.count) Kachel-Bilder geladen. Setze Mosaik zusammen.")
           await MainActor.run {
               self.statusText = "Setze Mosaik zusammen..."
+              self.matchedTilesCount = 0
+              self.totalTilesCount = rows
+              self.overallProgress = 0.95
           }
 
+          return await Self.renderUniform(gridMatches: gridMatches, tileImages: tileImages, rows: rows,
+                                          cols: cols, outputTileSize: outputTileSize) { completed, total in
+              self.matchedTilesCount = completed
+              self.overallProgress = 0.95 + 0.04 * Double(completed) / Double(total)
+          }
+      }
+
+    @concurrent
+    static func renderUniform(gridMatches: [[PhotoSampleID?]], tileImages: [PhotoSampleID: CGImage],
+                              rows: Int, cols: Int, outputTileSize: Int,
+                              progress: @escaping @MainActor @Sendable (Int, Int) -> Void) async -> CGImage? {
           let outputWidth = cols * outputTileSize
           let outputHeight = rows * outputTileSize
           let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -408,6 +467,9 @@ class MosaicEngine: ObservableObject {
 
                   outputContext.draw(tileCGImage, in: drawRect)
               }
+              if (row + 1).isMultiple(of: 10) || row + 1 == rows {
+                  await progress(row + 1, rows)
+              }
           }
 
           return outputContext.makeImage()
@@ -436,11 +498,16 @@ class MosaicEngine: ObservableObject {
         return bestID
     }
 
+    @concurrent
     private func loadTileImages(for sampleIDs: [PhotoSampleID], tileSize: Int, sampler: PhotoSamplerMode,
-                                blackAndWhite: Bool) -> [PhotoSampleID: CGImage] {
+                                blackAndWhite: Bool) async -> [PhotoSampleID: CGImage] {
         var cache: [PhotoSampleID: CGImage] = [:]
         let grouped = Dictionary(grouping: sampleIDs, by: \.assetID)
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: Array(grouped.keys), options: nil)
+        let total = fetchResult.count
+        await MainActor.run {
+            self.totalTilesCount = total
+        }
         for i in 0..<fetchResult.count {
             let asset = fetchResult.object(at: i)
             autoreleasepool {
@@ -450,6 +517,12 @@ class MosaicEngine: ObservableObject {
                     if let crop = PhotoSampler.sample(image, mode: sampler, index: id.index, blackAndWhite: blackAndWhite) {
                         cache[id] = crop
                     }
+                }
+            }
+            if (i + 1).isMultiple(of: 10) || i + 1 == total {
+                await MainActor.run {
+                    self.matchedTilesCount = i + 1
+                    self.overallProgress = 0.85 + 0.10 * Double(i + 1) / Double(total)
                 }
             }
         }
