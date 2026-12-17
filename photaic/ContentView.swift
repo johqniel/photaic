@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var isExporting = false
     @State private var exportError = ""
     @State private var showExportError = false
+    @State private var algorithm: MosaicAlgorithm = .uniform
 
     // Raster-Layout für unsere Preview-Bilder
     let columns = [GridItem(.adaptive(minimum: 70))]
@@ -44,6 +45,7 @@ struct ContentView: View {
                         .cornerRadius(10)
                 }
             }
+            .disabled(engine.isProcessing)
             .onChange(of: selectedItem) { _, newValue in
                 Task {
                     if let loadedImage = try? await newValue?.loadTransferable(type: Image.self) {
@@ -54,7 +56,7 @@ struct ContentView: View {
 
                         // Falls die Galerie schon gescannt wurde, direkt Mosaik bauen
                         if !engine.galleryFeatures.isEmpty {
-                            engine.generateMosaic(from: data)
+                            engine.generateMosaic(from: data, algorithm: algorithm)
                         }
                     }
                 }
@@ -63,6 +65,11 @@ struct ContentView: View {
             Text(engine.statusText)
                 .foregroundColor(.secondary)
 
+            Picker("Mosaik-Algorithmus", selection: $algorithm) {
+                Text("Gleichmäßiges Raster").tag(MosaicAlgorithm.uniform)
+                Text("Dynamische Größen").tag(MosaicAlgorithm.dynamic)
+            }
+            .disabled(engine.isProcessing)
 
             // Fortschrittsbalken während des Mosaik-Matchings
             if engine.isProcessing && engine.totalTilesCount > 0 {
@@ -75,7 +82,7 @@ struct ContentView: View {
                         .frame(maxWidth: 300)
 
                         let percent = Int((Double(engine.matchedTilesCount) / Double(engine.totalTilesCount)) * 100)
-                        Text("\(engine.matchedTilesCount) von \(engine.totalTilesCount) Kacheln zugeordnet (\(percent)%)")
+                        Text("\(engine.matchedTilesCount) von \(engine.totalTilesCount) abgeschlossen (\(percent)%)")
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .monospacedDigit() // Verhindert Wackeln der Zahlen beim Hochzählen
@@ -100,7 +107,7 @@ struct ContentView: View {
                 // Erscheint, sobald Bild gewählt UND Galerie analysiert wurde
                 if let selectedImageData, !engine.galleryFeatures.isEmpty {
                     Button(action: {
-                        engine.generateMosaic(from: selectedImageData)
+                        engine.generateMosaic(from: selectedImageData, algorithm: algorithm)
                     }) {
                         Text("Mosaik erstellen")
                             .padding()

@@ -17,6 +17,11 @@ struct ImageFeature {
     let featureVector: [Float] // Unsere Farbwerte (z.B. 192 Werte für ein 8x8 Bild)
 }
 
+enum MosaicAlgorithm {
+    case uniform
+    case dynamic
+}
+
 class MosaicEngine: ObservableObject {
 
     @Published var statusText: String = "Bereit für die Analyse"
@@ -186,14 +191,27 @@ class MosaicEngine: ObservableObject {
     }
 
     // MARK: - 3. Mosaik-Erstellung starten (aus ContentView aufrufbar mit `Data` vom PhotosPicker)
-    func generateMosaic(from targetImageData: Data, outputTileSize: Int = 64) {
+    func generateMosaic(from targetImageData: Data, outputTileSize: Int = 64, algorithm: MosaicAlgorithm = .uniform) {
         guard !galleryFeatures.isEmpty else {
             statusText = "Bitte zuerst die Galerie analysieren!"
             return
         }
 
-        guard let source = CGImageSourceCreateWithData(targetImageData as CFData, nil),
-              let targetCGImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        guard let source = CGImageSourceCreateWithData(targetImageData as CFData, nil) else {
+            statusText = "Zielbild konnte nicht geladen werden."
+            return
+        }
+        let targetCGImage: CGImage?
+        if algorithm == .dynamic {
+            targetCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: DynamicMosaic.maximumCanvasPixels
+            ] as CFDictionary)
+        } else {
+            targetCGImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        guard let targetCGImage else {
             statusText = "Zielbild konnte nicht geladen werden."
             return
         }
@@ -205,6 +223,25 @@ class MosaicEngine: ObservableObject {
         totalTilesCount = 0
 
         Task {
+            if algorithm == .dynamic {
+                do {
+                    let result = try await DynamicMosaic.build(
+                        target: targetCGImage,
+                        assetIDs: self.galleryFeatures.map(\.assetID),
+                        outputTileSize: outputTileSize
+                    ) { status, completed, total in
+                        self.statusText = status
+                        self.matchedTilesCount = completed
+                        self.totalTilesCount = total
+                    }
+                    self.mosaicImage = result
+                    self.statusText = "Dynamisches Mosaik fertig!"
+                } catch {
+                    self.statusText = "Fehler beim Erstellen des Mosaiks: \(error.localizedDescription)"
+                }
+                self.isProcessing = false
+                return
+            }
             if let finalCGImage = await buildMosaic(targetImage: targetCGImage,
                                                     analysis: self.galleryFeatures,
                                                     outputTileSize: outputTileSize) {
