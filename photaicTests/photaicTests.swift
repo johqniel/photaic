@@ -95,6 +95,82 @@ struct photaicTests {
         #expect(DynamicMosaic.baseline(prefix, row: 1, col: 1, span: 2, cols: 4) == 34)
     }
 
+    @Test func tileRangeUsesOnlySizesThatFit() {
+        #expect(DynamicMosaic.spans(minimum: 16, maximum: 128, rows: 5, cols: 7) == [1, 2, 4])
+        #expect(DynamicMosaic.spans(minimum: 8, maximum: 1024, rows: 128, cols: 128) == [1, 2, 4, 8, 16, 32, 64, 128])
+        #expect(DynamicMosaic.spans(minimum: 512, maximum: 512, rows: 2, cols: 3) == [1])
+    }
+
+    @Test func tripleSamplerCropsPortraitAndLandscape() throws {
+        for (width, height, columns, rows) in [(20, 30, 2, 3), (30, 20, 3, 2)] {
+            let context = try #require(CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            for row in 0..<rows {
+                for col in 0..<columns {
+                    let index = row * columns + col
+                    context.setFillColor(red: CGFloat(index + 1) / 6, green: 0, blue: 0, alpha: 1)
+                    context.fill(CGRect(x: col * 10, y: (rows - 1 - row) * 10, width: 10, height: 10))
+                }
+            }
+            let image = try #require(context.makeImage())
+            for index in 0..<6 {
+                let crop = try #require(PhotoSampler.sample(image, mode: .triple, index: index))
+                #expect(crop.width == 10 && crop.height == 10)
+                let pixels = try #require(DynamicMosaic.pixels(from: crop, width: 1, height: 1))
+                #expect(abs(pixels[0] - Float(index + 1) / 6) < 0.02)
+            }
+        }
+        #expect(PhotoSampler.cropRect(width: 7, height: 13, index: 5) == CGRect(x: 4, y: 10, width: 3, height: 3))
+        #expect(PhotoSampler.cropRect(width: 13, height: 7, index: 5) == CGRect(x: 10, y: 4, width: 3, height: 3))
+        #expect(PhotoSampler.cropRect(width: 1, height: 1, index: 0) == nil)
+    }
+
+    @Test func batchedMatchingKeepsCorrectPhotoSample() async throws {
+        let first = DynamicFeature(assetID: "photo", sampleIndex: 0, vectorsBySpan: [1: [0]])
+        let second = DynamicFeature(assetID: "photo", sampleIndex: 5, vectorsBySpan: [1: [1]])
+        let cells: [[Float]] = [[0], [1]]
+        let progress: DynamicMosaic.Progress = { _, _, _ in }
+        let firstBatch = try await DynamicMosaic.scoreBatch(
+            cells: cells, rows: 1, cols: 2, spans: [1], features: [first], previous: [:],
+            basePixels: 8, batchLabel: "", progress: progress
+        )
+        let batches = try await DynamicMosaic.scoreBatch(
+            cells: cells, rows: 1, cols: 2, spans: [1], features: [second], previous: firstBatch,
+            basePixels: 8, batchLabel: "", progress: progress
+        )
+        let tiles = try await DynamicMosaic.finishPlan(matches: batches, rows: 1, cols: 2, spans: [1], progress: progress)
+        #expect(tiles.map(\.sampleIndex) == [0, 5])
+        #expect(tiles.allSatisfy { $0.assetID == "photo" })
+    }
+
+    @Test func matchingRendersSelectedCropOfSamePhoto() async throws {
+        let context = try #require(CGContext(
+            data: nil, width: 20, height: 30, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        for index in 0..<6 {
+            context.setFillColor(red: CGFloat(index + 1) / 6, green: 0, blue: 0, alpha: 1)
+            context.fill(CGRect(x: (index % 2) * 10, y: (2 - index / 2) * 10, width: 10, height: 10))
+        }
+        let image = try #require(context.makeImage())
+        var features: [DynamicFeature] = []
+        var images: [PhotoSampleID: CGImage] = [:]
+        for index in 0..<6 {
+            let crop = try #require(PhotoSampler.sample(image, mode: .triple, index: index))
+            let vector = try #require(DynamicMosaic.pixels(from: crop, width: 8, height: 8))
+            features.append(DynamicFeature(assetID: "photo", sampleIndex: index, vectorsBySpan: [1: vector]))
+            images[PhotoSampleID(assetID: "photo", index: index)] = crop
+        }
+        let target = try #require(features[5].vectorsBySpan[1])
+        let tiles = try await DynamicMosaic.plan(cells: [target], rows: 1, cols: 1, features: features) { _, _, _ in }
+        #expect(tiles.count == 1 && tiles[0].sampleIndex == 5)
+        let result = try DynamicMosaic.render(tiles: tiles, images: images, rows: 1, cols: 1, tileSize: 8)
+        let pixels = try #require(DynamicMosaic.pixels(from: result, width: 1, height: 1))
+        #expect(pixels[0] > 0.98)
+    }
+
     @Test func dynamicPlanCoversEveryCellOnce() async throws {
         let cells: [[Float]] = [[0.5], [0.5], [0.5], [0.5], [0], [1], [0.5], [1], [0]]
         let feature = DynamicFeature(assetID: "photo", vectorsBySpan: [1: [0.5], 2: [0, 1, 1, 0]])
@@ -126,7 +202,10 @@ struct photaicTests {
             DynamicTile(row: 1, col: 0, span: 1, assetID: "blue", gain: 0)
         ]
         let result = try DynamicMosaic.render(
-            tiles: tiles, images: ["red": image(red: 1, blue: 0), "blue": image(red: 0, blue: 1)],
+            tiles: tiles, images: [
+                PhotoSampleID(assetID: "red", index: 0): image(red: 1, blue: 0),
+                PhotoSampleID(assetID: "blue", index: 0): image(red: 0, blue: 1)
+            ],
             rows: 2, cols: 1, tileSize: 2
         )
         let pixels = try #require(DynamicMosaic.pixels(from: result, width: 2, height: 4))
@@ -168,7 +247,10 @@ struct photaicTests {
             features: [feature(redImage, id: "red"), feature(blueImage, id: "blue")]
         ) { _, _, _ in }
         let result = try DynamicMosaic.render(
-            tiles: tiles, images: ["red": redImage, "blue": blueImage], rows: 2, cols: 2, tileSize: 8
+            tiles: tiles, images: [
+                PhotoSampleID(assetID: "red", index: 0): redImage,
+                PhotoSampleID(assetID: "blue", index: 0): blueImage
+            ], rows: 2, cols: 2, tileSize: 8
         )
         let output = try #require(DynamicMosaic.pixels(from: result, width: 16, height: 16))
         #expect(output[0] > 0.9 && output[2] < 0.1)

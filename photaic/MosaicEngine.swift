@@ -12,9 +12,14 @@ import UIKit
 #endif
 
 // 1. Unsere Datenstruktur für ein Galerie-Bild
-struct ImageFeature {
-    let assetID: String // Die Apple-interne ID des Bildes
-    let featureVector: [Float] // Unsere Farbwerte (z.B. 192 Werte für ein 8x8 Bild)
+nonisolated struct ImageFeature: Sendable {
+    let sampleID: PhotoSampleID
+    let featureVector: [Float]
+}
+
+nonisolated struct PhotoScanSettings: Equatable, Sendable {
+    let photoLimit: Int
+    let sampler: PhotoSamplerMode
 }
 
 enum MosaicAlgorithm {
@@ -27,6 +32,7 @@ class MosaicEngine: ObservableObject {
     @Published var statusText: String = "Bereit für die Analyse"
     @Published var isProcessing: Bool = false
     @Published var galleryFeatures: [ImageFeature] = [] // Hier speichern wir alle Vektoren
+    @Published private(set) var scanSettings: PhotoScanSettings?
     @Published var mosaicImage: CGImage? = nil
 
     @Published var matchedTilesCount: Int = 0
@@ -36,8 +42,15 @@ class MosaicEngine: ObservableObject {
         Thread.isMainThread
     }
 
-    func startAnalysis() {
+    func startAnalysis(settings: PhotoScanSettings) {
+        guard settings.photoLimit > 0 else {
+            statusText = "Bitte eine positive Anzahl von Fotos eingeben."
+            return
+        }
         isProcessing = true
+        scanSettings = nil
+        matchedTilesCount = 0
+        totalTilesCount = 0
         statusText = "Frage Berechtigung ab..."
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
@@ -60,96 +73,65 @@ class MosaicEngine: ObservableObject {
                 return
             }
 
-            await scanGallery()
+            let (photoCount, skipped) = await scanGallery(settings: settings)
 
             await MainActor.run {
-                self.statusText = "Fertig! \(self.galleryFeatures.count) Bilder analysiert."
+                self.scanSettings = photoCount > 0 ? settings : nil
+                self.statusText = photoCount > 0
+                    ? "Fertig! \(photoCount) Fotos, \(self.galleryFeatures.count) Ausschnitte analysiert." +
+                        (skipped > 0 ? " \(skipped) Fotos konnten nicht geladen werden." : "")
+                    : "Keine Fotos konnten analysiert werden."
                 self.isProcessing = false
             }
         }
     }
 
-    private func scanGallery() async {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss.SSS"
-
+    @concurrent
+    private func scanGallery(settings: PhotoScanSettings) async -> (Int, Int) {
         await MainActor.run { self.statusText = "Lade Galerie-Daten..." }
-
-        print("DEBUG: [\(formatter.string(from: Date()))] scanGallery gestartet. Main Thread? \(Thread.isMainThread)")
-
-        // TEST 1: Gibt es überhaupt Alben? (Prüft die Datenbank-Verbindung generell)
-        print("DEBUG: [\(formatter.string(from: Date()))] Teste Zugriff auf Smart Albums (System Mediathek)...")
-        let smartAlbums = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .albumRegular, options: nil)
-        print("DEBUG: [\(formatter.string(from: Date()))] Smart Albums gefunden: \(smartAlbums.count)")
-
-        // TEST 2: Die harte Blockade messen
-        print("DEBUG: [\(formatter.string(from: Date()))] Bereite fetchOptions für Assets vor...")
         let fetchOptions = PHFetchOptions()
-        // Wir zwingen ihn, explizit überall zu suchen (Lokal, iCloud, iTunes Sync)
         fetchOptions.includeAssetSourceTypes = [.typeUserLibrary, .typeCloudShared, .typeiTunesSynced]
-
-        print("DEBUG: [\(formatter.string(from: Date()))] Rufe PHAsset.fetchAssets auf (Hier passiert der Timeout!)...")
-        let startTime = CFAbsoluteTimeGetCurrent()
-
+        fetchOptions.fetchLimit = settings.photoLimit
         let assets = PHAsset.fetchAssets(with: .image, options: fetchOptions)
-
-        let timeElapsed = CFAbsoluteTimeGetCurrent() - startTime
-        print("DEBUG: [\(formatter.string(from: Date()))] fetchAssets abgeschlossen!")
-        print("DEBUG: ---> BENÖTIGTE ZEIT: \(String(format: "%.3f", timeElapsed)) Sekunden <---")
-        print("DEBUG: ---> GEFUNDENE BILDER: \(assets.count) <---")
-
-        if assets.count == 0 {
-            print("DEBUG: [\(formatter.string(from: Date()))] ABBRUCH: Da 0 Bilder gefunden wurden, überspringen wir die Bild-Ladeschleife.")
-            return
-        }
-
-        let manager = PHImageManager.default()
-        let requestOptions = PHImageRequestOptions()
-        requestOptions.isSynchronous = true
-        requestOptions.deliveryMode = .fastFormat
-        requestOptions.isNetworkAccessAllowed = true
-
         var tempFeatures: [ImageFeature] = []
-        let targetSize = CGSize(width: 8, height: 8)
-        let maxImagesToTest = min(assets.count, 1000)
-
-        print("DEBUG: [\(formatter.string(from: Date()))] Starte Ladeschleife für \(maxImagesToTest) Bilder...")
-
-        for i in 0..<maxImagesToTest {
+        var photoCount = 0
+        var skipped = 0
+        for i in 0..<assets.count {
             let asset = assets.object(at: i)
-            let loopStartTime = CFAbsoluteTimeGetCurrent()
-
-            autoreleasepool {
-                _ = manager.requestImage(for: asset, targetSize: targetSize, contentMode: .aspectFill, options: requestOptions) { image, info in
-
-                    let imageLoadTime = CFAbsoluteTimeGetCurrent() - loopStartTime
-                    print("DEBUG: [\(formatter.string(from: Date()))] Bild \(i) geladen in \(String(format: "%.3f", imageLoadTime))s. Info: \(String(describing: info))")
-
-                    #if os(macOS)
-                    var rect = CGRect(x: 0, y: 0, width: targetSize.width, height: targetSize.height)
-                    let extractedCGImage = image?.cgImage(forProposedRect: &rect, context: nil, hints: nil)
-                    #else
-                    let extractedCGImage = image?.cgImage
-                    #endif
-
-                    if let cgImage = extractedCGImage {
-                        let vector = self.extractPixels(from: cgImage)
-                        let feature = ImageFeature(assetID: asset.localIdentifier, featureVector: vector)
-                        tempFeatures.append(feature)
-                    }
+            let samples: [ImageFeature] = autoreleasepool {
+                guard let image = PhotoSampler.load(asset: asset, mode: settings.sampler, sampleSize: 8, fast: true) else {
+                    return []
+                }
+                return (0..<settings.sampler.sampleCount).compactMap { index in
+                    guard let crop = PhotoSampler.sample(image, mode: settings.sampler, index: index) else { return nil }
+                    let vector = Self.extractPixels(from: crop)
+                    guard vector.count == 192 else { return nil }
+                    return ImageFeature(sampleID: PhotoSampleID(assetID: asset.localIdentifier, index: index), featureVector: vector)
+                }
+            }
+            if samples.count == settings.sampler.sampleCount {
+                tempFeatures.append(contentsOf: samples)
+                photoCount += 1
+            } else {
+                skipped += 1
+            }
+            if (i + 1).isMultiple(of: 10) || i + 1 == assets.count {
+                await MainActor.run {
+                    self.statusText = "Analysiere Fotos: \(i + 1) / \(assets.count)"
+                    self.matchedTilesCount = i + 1
+                    self.totalTilesCount = assets.count
                 }
             }
         }
-
-        print("DEBUG: [\(formatter.string(from: Date()))] Schleife beendet. \(tempFeatures.count) Vektoren erstellt.")
-
+        let features = tempFeatures
         await MainActor.run {
-            self.galleryFeatures = tempFeatures
+            self.galleryFeatures = features
         }
+        return (photoCount, skipped)
     }
 
     // 2. Extrahiert die RGB Werte aus einem kleinen Bild in ein Float-Array
-    private func extractPixels(from cgImage: CGImage) -> [Float] {
+    nonisolated private static func extractPixels(from cgImage: CGImage) -> [Float] {
         let width = 8
         let height = 8
         let bytesPerPixel = 4 // RGBA
@@ -191,8 +173,9 @@ class MosaicEngine: ObservableObject {
     }
 
     // MARK: - 3. Mosaik-Erstellung starten (aus ContentView aufrufbar mit `Data` vom PhotosPicker)
-    func generateMosaic(from targetImageData: Data, outputTileSize: Int = 64, algorithm: MosaicAlgorithm = .uniform) {
-        guard !galleryFeatures.isEmpty else {
+    func generateMosaic(from targetImageData: Data, outputTileSize: Int = 64, algorithm: MosaicAlgorithm = .uniform,
+                        minimumTileSize: Int = 32, maximumTileSize: Int = 256) {
+        guard !galleryFeatures.isEmpty, let scanSettings else {
             statusText = "Bitte zuerst die Galerie analysieren!"
             return
         }
@@ -206,7 +189,7 @@ class MosaicEngine: ObservableObject {
             targetCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: DynamicMosaic.maximumCanvasPixels
+                kCGImageSourceThumbnailMaxPixelSize: max(DynamicMosaic.maximumCanvasPixels, maximumTileSize)
             ] as CFDictionary)
         } else {
             targetCGImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
@@ -227,7 +210,10 @@ class MosaicEngine: ObservableObject {
                 do {
                     let result = try await DynamicMosaic.build(
                         target: targetCGImage,
-                        assetIDs: self.galleryFeatures.map(\.assetID),
+                        assetIDs: Array(Set(self.galleryFeatures.map(\.sampleID.assetID))),
+                        sampler: scanSettings.sampler,
+                        minimumTileSize: minimumTileSize,
+                        maximumTileSize: maximumTileSize,
                         outputTileSize: outputTileSize
                     ) { status, completed, total in
                         self.statusText = status
@@ -244,6 +230,7 @@ class MosaicEngine: ObservableObject {
             }
             if let finalCGImage = await buildMosaic(targetImage: targetCGImage,
                                                     analysis: self.galleryFeatures,
+                                                    sampler: scanSettings.sampler,
                                                     outputTileSize: outputTileSize) {
                 await MainActor.run {
                     self.mosaicImage = finalCGImage
@@ -262,6 +249,7 @@ class MosaicEngine: ObservableObject {
     // MARK: - 4. Die eigentliche buildMosaic Logik
     private func buildMosaic(targetImage: CGImage,
                                analysis: [ImageFeature],
+                               sampler: PhotoSamplerMode,
                                outputTileSize: Int = 64) async -> CGImage? {
           guard !analysis.isEmpty else { return nil }
 
@@ -281,21 +269,21 @@ class MosaicEngine: ObservableObject {
               self.statusText = "Suche passende Bilder: 0 / \(totalTiles) (Fortschritt pro Zeile)"
           }
 
-          var gridMatches = [[String]](repeating: [String](repeating: "", count: cols), count: rows)
-          var uniqueAssetIDs = Set<String>()
+          var gridMatches = [[PhotoSampleID?]](repeating: [PhotoSampleID?](repeating: nil, count: cols), count: rows)
+          var uniqueAssetIDs = Set<PhotoSampleID>()
           var processedCount = 0
           var lastProgressLog = matchingStart
 
           print("MOSAIK: Starte \(rows) Aufgaben für das Matching.")
-          await withTaskGroup(of: (Int, [String], Set<String>).self) { group in
+          await withTaskGroup(of: (Int, [PhotoSampleID?], Set<PhotoSampleID>).self) { group in
               for row in 0..<rows {
                   group.addTask {
                       let rowStart = CFAbsoluteTimeGetCurrent()
                       if row < 3 {
                           print("MOSAIK: Zeile \(row + 1) gestartet, Hauptthread: \(Self.isMainThread()).")
                       }
-                      var rowMatches = [String](repeating: "", count: cols)
-                      var rowUniqueIDs = Set<String>()
+                      var rowMatches = [PhotoSampleID?](repeating: nil, count: cols)
+                      var rowUniqueIDs = Set<PhotoSampleID>()
 
                       for col in 0..<cols {
                           if row == 0 && col == 0 {
@@ -312,11 +300,11 @@ class MosaicEngine: ObservableObject {
                               if row == 0 && col == 0 {
                                   print("MOSAIK: Erste Kachel: Pixel extrahieren.")
                               }
-                              let cellVector = self.extractPixels(from: cellCGImage)
+                              let cellVector = Self.extractPixels(from: cellCGImage)
                               if row == 0 && col == 0 {
                                   print("MOSAIK: Erste Kachel: Vergleiche \(analysis.count) Bilder.")
                               }
-                              if let bestID = self.findBestMatch(for: cellVector, in: analysis) {
+                              if let bestID = Self.findBestMatch(for: cellVector, in: analysis) {
                                   rowMatches[col] = bestID
                                   rowUniqueIDs.insert(bestID)
                               }
@@ -360,7 +348,7 @@ class MosaicEngine: ObservableObject {
               self.statusText = "Lade \(uniqueAssetIDs.count) einzigartige Kachel-Bilder..."
           }
 
-          let tileImages = loadTileImages(for: Array(uniqueAssetIDs), tileSize: outputTileSize)
+          let tileImages = loadTileImages(for: Array(uniqueAssetIDs), tileSize: outputTileSize, sampler: sampler)
 
           // Phase 3: Gesamtbild zusammensetzen
           print("MOSAIK: \(tileImages.count) Kachel-Bilder geladen. Setze Mosaik zusammen.")
@@ -386,8 +374,8 @@ class MosaicEngine: ObservableObject {
 
           for row in 0..<rows {
               for col in 0..<cols {
-                  let assetID = gridMatches[row][col]
-                  guard let tileCGImage = tileImages[assetID] else { continue }
+                  guard let assetID = gridMatches[row][col],
+                        let tileCGImage = tileImages[assetID] else { return nil }
 
                   let flippedRow = (rows - 1) - row
                   let drawRect = CGRect(
@@ -405,8 +393,8 @@ class MosaicEngine: ObservableObject {
       }
 
     // MARK: - Hilfsfunktionen für Matching & Laden
-    private func findBestMatch(for targetVector: [Float], in analysis: [ImageFeature]) -> String? {
-        var bestID: String?
+    nonisolated private static func findBestMatch(for targetVector: [Float], in analysis: [ImageFeature]) -> PhotoSampleID? {
+        var bestID: PhotoSampleID?
         var minDistance: Float = .infinity
         let count = vDSP_Length(targetVector.count)
 
@@ -420,39 +408,26 @@ class MosaicEngine: ObservableObject {
 
             if distance < minDistance {
                 minDistance = distance
-                bestID = feature.assetID
+                bestID = feature.sampleID
             }
         }
 
         return bestID
     }
 
-    private func loadTileImages(for assetIDs: [String], tileSize: Int) -> [String: CGImage] {
-        var cache: [String: CGImage] = [:]
-        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: assetIDs, options: nil)
-
-        let manager = PHImageManager.default()
-        let options = PHImageRequestOptions()
-        options.isSynchronous = true
-        options.deliveryMode = .highQualityFormat
-        options.isNetworkAccessAllowed = true
-
-        let cgSize = CGSize(width: tileSize, height: tileSize)
-
+    private func loadTileImages(for sampleIDs: [PhotoSampleID], tileSize: Int, sampler: PhotoSamplerMode) -> [PhotoSampleID: CGImage] {
+        var cache: [PhotoSampleID: CGImage] = [:]
+        let grouped = Dictionary(grouping: sampleIDs, by: \.assetID)
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: Array(grouped.keys), options: nil)
         for i in 0..<fetchResult.count {
             let asset = fetchResult.object(at: i)
             autoreleasepool {
-                manager.requestImage(for: asset, targetSize: cgSize, contentMode: .aspectFill, options: options) { image, _ in
-                    #if os(macOS)
-                    var rect = CGRect(origin: .zero, size: cgSize)
-                    if let cgImg = image?.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
-                        cache[asset.localIdentifier] = cgImg
+                guard let image = PhotoSampler.load(asset: asset, mode: sampler, sampleSize: tileSize),
+                      let ids = grouped[asset.localIdentifier] else { return }
+                for id in ids {
+                    if let crop = PhotoSampler.sample(image, mode: sampler, index: id.index) {
+                        cache[id] = crop
                     }
-                    #else
-                    if let cgImg = image?.cgImage {
-                        cache[asset.localIdentifier] = cgImg
-                    }
-                    #endif
                 }
             }
         }

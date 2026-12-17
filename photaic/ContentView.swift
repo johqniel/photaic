@@ -13,11 +13,29 @@ struct ContentView: View {
     @State private var exportError = ""
     @State private var showExportError = false
     @State private var algorithm: MosaicAlgorithm = .uniform
+    @State private var photoLimit = 1000
+    @State private var sampler = PhotoSamplerMode.standard
+    @State private var minimumTileSize = 32
+    @State private var maximumTileSize = 256
+
+    private var scanSettings: PhotoScanSettings {
+        PhotoScanSettings(photoLimit: photoLimit, sampler: sampler)
+    }
+
+    private var hasCurrentScan: Bool {
+        engine.scanSettings == scanSettings && !engine.galleryFeatures.isEmpty
+    }
 
     // Raster-Layout für unsere Preview-Bilder
     let columns = [GridItem(.adaptive(minimum: 70))]
 
     var body: some View {
+        ScrollView {
+            content
+        }
+    }
+
+    private var content: some View {
         VStack(spacing: 20) {
             Text("Photaic")
                 .font(.largeTitle)
@@ -55,8 +73,9 @@ struct ContentView: View {
                         selectedImageData = data
 
                         // Falls die Galerie schon gescannt wurde, direkt Mosaik bauen
-                        if !engine.galleryFeatures.isEmpty {
-                            engine.generateMosaic(from: data, algorithm: algorithm)
+                        if hasCurrentScan {
+                            engine.generateMosaic(from: data, algorithm: algorithm,
+                                                  minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize)
                         }
                     }
                 }
@@ -70,6 +89,52 @@ struct ContentView: View {
                 Text("Dynamische Größen").tag(MosaicAlgorithm.dynamic)
             }
             .disabled(engine.isProcessing)
+
+            VStack {
+                Text("Anzahl Fotos")
+                TextField("Anzahl Fotos", value: $photoLimit, format: .number)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 100)
+                Picker("Sampler", selection: $sampler) {
+                    Text("Standard").tag(PhotoSamplerMode.standard)
+                    Text("Triple (6 Ausschnitte)").tag(PhotoSamplerMode.triple)
+                }
+            }
+            .disabled(engine.isProcessing)
+            if photoLimit <= 0 {
+                Text("Bitte eine positive Anzahl Fotos eingeben.")
+                    .font(.caption)
+            }
+
+            if algorithm == .dynamic {
+                VStack {
+                    Picker("Kleinste Kachel", selection: $minimumTileSize) {
+                        ForEach(DynamicMosaic.availableSizes, id: \.self) { size in
+                            Text("\(size) px").tag(size)
+                        }
+                    }
+                    Picker("Größte Kachel", selection: $maximumTileSize) {
+                        ForEach(DynamicMosaic.availableSizes, id: \.self) { size in
+                            Text("\(size) px").tag(size)
+                        }
+                    }
+                }
+                .disabled(engine.isProcessing)
+                .onChange(of: minimumTileSize) { _, value in
+                    if value > maximumTileSize { maximumTileSize = value }
+                }
+                .onChange(of: maximumTileSize) { _, value in
+                    if value < minimumTileSize { minimumTileSize = value }
+                }
+                Text("Kachelgrößen auf der Arbeitsfläche; große Kacheln werden nur verwendet, wenn sie hineinpassen.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            if engine.scanSettings != nil && !hasCurrentScan {
+                Text("Für die geänderten Foto-Einstellungen die Galerie erneut scannen.")
+                    .font(.caption)
+            }
 
             // Fortschrittsbalken während des Mosaik-Matchings
             if engine.isProcessing && engine.totalTilesCount > 0 {
@@ -93,7 +158,7 @@ struct ContentView: View {
             // Action-Buttons nebeneinander oder untereinander
             HStack(spacing: 12) {
                 Button(action: {
-                    engine.startAnalysis()
+                    engine.startAnalysis(settings: scanSettings)
                 }) {
                     Text(engine.isProcessing ? "Analysiere..." : "Galerie-Scan starten")
                         .padding()
@@ -102,12 +167,13 @@ struct ContentView: View {
                         .foregroundColor(.white)
                         .cornerRadius(10)
                 }
-                .disabled(engine.isProcessing)
+                .disabled(engine.isProcessing || photoLimit <= 0)
 
                 // Erscheint, sobald Bild gewählt UND Galerie analysiert wurde
-                if let selectedImageData, !engine.galleryFeatures.isEmpty {
+                if let selectedImageData, hasCurrentScan {
                     Button(action: {
-                        engine.generateMosaic(from: selectedImageData, algorithm: algorithm)
+                        engine.generateMosaic(from: selectedImageData, algorithm: algorithm,
+                                              minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize)
                     }) {
                         Text("Mosaik erstellen")
                             .padding()
@@ -138,18 +204,15 @@ struct ContentView: View {
 
             // --- DIE 8x8 VEKTOR-VORSCHAU ---
             if !engine.galleryFeatures.isEmpty {
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 15) {
-                        ForEach(engine.galleryFeatures, id: \.assetID) { feature in
-                            FeaturePreviewView(feature: feature)
-                        }
+                LazyVGrid(columns: columns, spacing: 15) {
+                    ForEach(engine.galleryFeatures, id: \.sampleID) { feature in
+                        FeaturePreviewView(feature: feature)
                     }
-                    .padding()
                 }
+                .padding()
             }
-
-            Spacer()
         }
+        .frame(maxWidth: .infinity)
         .fileExporter(
             isPresented: $isExporting,
             document: exportDocument,

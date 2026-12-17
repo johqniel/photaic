@@ -14,7 +14,19 @@ nonisolated struct DynamicTile: Sendable {
     let col: Int
     let span: Int
     let assetID: String
+    let sampleIndex: Int
     let gain: Double
+
+    init(row: Int, col: Int, span: Int, assetID: String, sampleIndex: Int = 0, gain: Double) {
+        self.row = row
+        self.col = col
+        self.span = span
+        self.assetID = assetID
+        self.sampleIndex = sampleIndex
+        self.gain = gain
+    }
+
+    var sampleID: PhotoSampleID { PhotoSampleID(assetID: assetID, index: sampleIndex) }
 
     func overlaps(_ other: DynamicTile) -> Bool {
         col < other.col + other.span && other.col < col + span &&
@@ -24,7 +36,19 @@ nonisolated struct DynamicTile: Sendable {
 
 nonisolated struct DynamicFeature: Sendable {
     let assetID: String
+    let sampleIndex: Int
     let vectorsBySpan: [Int: [Float]]
+
+    init(assetID: String, sampleIndex: Int = 0, vectorsBySpan: [Int: [Float]]) {
+        self.assetID = assetID
+        self.sampleIndex = sampleIndex
+        self.vectorsBySpan = vectorsBySpan
+    }
+}
+
+nonisolated struct DynamicMatch: Sendable {
+    let sampleID: PhotoSampleID
+    let sse: Float
 }
 
 nonisolated enum DynamicMosaicError: LocalizedError {
@@ -49,6 +73,7 @@ nonisolated enum DynamicMosaic {
     static let baseCellPixels = 32
     static let baseFeatureDim = 8
     static let tileSpans = [1, 2, 4, 8]
+    static let availableSizes = [8, 16, 32, 64, 128, 256, 512, 1024]
     static let strideInCells = 1
     static let exactSolverClusterLimit = 25
     static let maximumCanvasPixels = 768
@@ -59,13 +84,21 @@ nonisolated enum DynamicMosaic {
     static func build(
         target: CGImage,
         assetIDs: [String],
+        sampler: PhotoSamplerMode,
+        minimumTileSize: Int,
+        maximumTileSize: Int,
         outputTileSize: Int,
         progress: @escaping Progress
     ) async throws -> CGImage {
-        guard !assetIDs.isEmpty, outputTileSize > 0 else { throw DynamicMosaicError.invalidFeatures }
-        let scale = min(1.0, Double(maximumCanvasPixels) / Double(max(target.width, target.height)))
-        let cols = max(1, Int((Double(target.width) * scale / Double(baseCellPixels)).rounded()))
-        let rows = max(1, Int((Double(target.height) * scale / Double(baseCellPixels)).rounded()))
+        guard !assetIDs.isEmpty, outputTileSize > 0, availableSizes.contains(minimumTileSize),
+              availableSizes.contains(maximumTileSize), minimumTileSize <= maximumTileSize else {
+            throw DynamicMosaicError.invalidFeatures
+        }
+        let canvasLimit = max(maximumCanvasPixels, maximumTileSize)
+        let scale = min(1.0, Double(canvasLimit) / Double(max(target.width, target.height)))
+        let cols = max(1, Int((Double(target.width) * scale / Double(minimumTileSize)).rounded()))
+        let rows = max(1, Int((Double(target.height) * scale / Double(minimumTileSize)).rounded()))
+        let spans = spans(minimum: minimumTileSize, maximum: maximumTileSize, rows: rows, cols: cols)
         let width = cols * baseFeatureDim
         let height = rows * baseFeatureDim
         guard let targetPixels = pixels(from: target, width: width, height: height) else {
@@ -76,55 +109,82 @@ nonisolated enum DynamicMosaic {
         await progress("Berechne Bildmerkmale für mehrere Größen...", 0, assetIDs.count)
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: assetIDs, options: nil)
         guard assets.count == assetIDs.count else { throw DynamicMosaicError.photoUnavailable }
-        var features: [DynamicFeature] = []
-        features.reserveCapacity(assets.count)
-        let maxDim = baseFeatureDim * (tileSpans.max() ?? 1)
-        for index in 0..<assets.count {
-            try Task.checkCancellation()
-            let asset = assets.object(at: index)
-            let feature = try autoreleasepool {
-                guard let image = loadImage(asset: asset, size: maxDim) else {
-                    throw DynamicMosaicError.photoUnavailable
-                }
-                var vectors: [Int: [Float]] = [:]
-                for span in tileSpans {
-                    let dim = baseFeatureDim * span
-                    guard let rgb = pixels(from: image, width: dim, height: dim) else {
-                        throw DynamicMosaicError.invalidFeatures
+        let bytesPerPhoto = spans.reduce(0) { $0 + 4 * 3 * baseFeatureDim * baseFeatureDim * $1 * $1 } * sampler.sampleCount
+        let batchSize = max(1, min(assets.count, (64 * 1024 * 1024) / bytesPerPhoto))
+        var matches: [Int: [DynamicMatch?]] = [:]
+        for start in stride(from: 0, to: assets.count, by: batchSize) {
+            var features: [DynamicFeature] = []
+            let end = min(start + batchSize, assets.count)
+            for index in start..<end {
+                try Task.checkCancellation()
+                let asset = assets.object(at: index)
+                let photoFeatures: [DynamicFeature] = try autoreleasepool {
+                    guard let image = PhotoSampler.load(asset: asset, mode: sampler,
+                                                        sampleSize: baseFeatureDim * (spans.max() ?? 1)) else {
+                        throw DynamicMosaicError.photoUnavailable
                     }
-                    vectors[span] = cells(from: rgb, cols: span, rows: span, cellDim: baseFeatureDim).flatMap { $0 }
+                    return try (0..<sampler.sampleCount).map { sampleIndex in
+                        guard let crop = PhotoSampler.sample(image, mode: sampler, index: sampleIndex) else {
+                            throw DynamicMosaicError.invalidFeatures
+                        }
+                        var vectors: [Int: [Float]] = [:]
+                        for span in spans {
+                            let dim = baseFeatureDim * span
+                            guard let rgb = pixels(from: crop, width: dim, height: dim) else {
+                                throw DynamicMosaicError.invalidFeatures
+                            }
+                            vectors[span] = cells(from: rgb, cols: span, rows: span, cellDim: baseFeatureDim).flatMap { $0 }
+                        }
+                        return DynamicFeature(assetID: asset.localIdentifier, sampleIndex: sampleIndex, vectorsBySpan: vectors)
+                    }
                 }
-                return DynamicFeature(assetID: asset.localIdentifier, vectorsBySpan: vectors)
+                features.append(contentsOf: photoFeatures)
+                if (index + 1).isMultiple(of: 10) || index + 1 == end {
+                    await progress("Berechne Bildmerkmale...", index + 1, assets.count)
+                }
             }
-            features.append(feature)
-            if (index + 1).isMultiple(of: 10) || index + 1 == assets.count {
-                await progress("Berechne Bildmerkmale für mehrere Größen...", index + 1, assetIDs.count)
-            }
+            matches = try await scoreBatch(
+                cells: targetCells, rows: rows, cols: cols, spans: spans, features: features,
+                previous: matches, basePixels: minimumTileSize,
+                batchLabel: "Fotos \(start + 1)–\(end) / \(assets.count)", progress: progress
+            )
         }
-
-        let tiles = try await plan(cells: targetCells, rows: rows, cols: cols, features: features, progress: progress)
+        let tiles = try await finishPlan(matches: matches, rows: rows, cols: cols, spans: spans, progress: progress)
         await progress("Lade ausgewählte Bilder...", 0, 0)
-        var maxSpans: [String: Int] = [:]
+        var maxSpans: [PhotoSampleID: Int] = [:]
         for tile in tiles {
-            maxSpans[tile.assetID] = max(maxSpans[tile.assetID] ?? 0, tile.span)
+            maxSpans[tile.sampleID] = max(maxSpans[tile.sampleID] ?? 0, tile.span)
         }
-        let selected = PHAsset.fetchAssets(withLocalIdentifiers: Array(maxSpans.keys), options: nil)
-        guard selected.count == maxSpans.count else { throw DynamicMosaicError.photoUnavailable }
-        var images: [String: CGImage] = [:]
+        let grouped = Dictionary(grouping: maxSpans.keys, by: \.assetID)
+        let selected = PHAsset.fetchAssets(withLocalIdentifiers: Array(grouped.keys), options: nil)
+        guard selected.count == grouped.count else { throw DynamicMosaicError.photoUnavailable }
+        var images: [PhotoSampleID: CGImage] = [:]
         for index in 0..<selected.count {
             try Task.checkCancellation()
             let asset = selected.object(at: index)
-            guard let span = maxSpans[asset.localIdentifier],
-                  let image = loadImage(asset: asset, size: span * outputTileSize) else {
+            guard let ids = grouped[asset.localIdentifier],
+                  let span = ids.compactMap({ maxSpans[$0] }).max(),
+                  let image = PhotoSampler.load(asset: asset, mode: sampler, sampleSize: span * outputTileSize) else {
                 throw DynamicMosaicError.photoUnavailable
             }
-            images[asset.localIdentifier] = image
+            for id in ids {
+                guard let crop = PhotoSampler.sample(image, mode: sampler, index: id.index) else {
+                    throw DynamicMosaicError.photoUnavailable
+                }
+                images[id] = crop
+            }
             if (index + 1).isMultiple(of: 10) || index + 1 == selected.count {
                 await progress("Lade ausgewählte Bilder...", index + 1, selected.count)
             }
         }
         await progress("Setze dynamisches Mosaik zusammen...", 0, 0)
         return try render(tiles: tiles, images: images, rows: rows, cols: cols, tileSize: outputTileSize)
+    }
+
+    static func spans(minimum: Int, maximum: Int, rows: Int, cols: Int) -> [Int] {
+        availableSizes.filter {
+            $0 >= minimum && $0 <= maximum && $0 / minimum <= min(rows, cols)
+        }.map { $0 / minimum }
     }
 
     static func pixels(from image: CGImage, width: Int, height: Int) -> [Float]? {
@@ -186,14 +246,14 @@ nonisolated enum DynamicMosaic {
         return vector
     }
 
-    static func bestMatch(_ vector: [Float], features: [DynamicFeature], span: Int) -> (String, Float)? {
-        var best: (String, Float)?
+    static func bestMatch(_ vector: [Float], features: [DynamicFeature], span: Int) -> DynamicMatch? {
+        var best: DynamicMatch?
         for feature in features {
             guard let candidate = feature.vectorsBySpan[span], candidate.count == vector.count else { continue }
             var distance: Float = 0
             vDSP_distancesq(vector, 1, candidate, 1, &distance, vDSP_Length(vector.count))
-            if best.map({ distance < $0.1 }) ?? true {
-                best = (feature.assetID, distance)
+            if best.map({ distance < $0.sse }) ?? true {
+                best = DynamicMatch(sampleID: PhotoSampleID(assetID: feature.assetID, index: feature.sampleIndex), sse: distance)
             }
         }
         return best
@@ -204,66 +264,87 @@ nonisolated enum DynamicMosaic {
         cells: [[Float]], rows: Int, cols: Int, features: [DynamicFeature],
         progress: @escaping Progress
     ) async throws -> [DynamicTile] {
+        let spans = tileSpans.filter { $0 <= rows && $0 <= cols }
+        let matches = try await scoreBatch(cells: cells, rows: rows, cols: cols, spans: spans,
+                                           features: features, previous: [:], basePixels: baseCellPixels,
+                                           batchLabel: "", progress: progress)
+        return try await finishPlan(matches: matches, rows: rows, cols: cols, spans: spans, progress: progress)
+    }
+
+    @concurrent
+    static func scoreBatch(
+        cells: [[Float]], rows: Int, cols: Int, spans: [Int], features: [DynamicFeature],
+        previous: [Int: [DynamicMatch?]], basePixels: Int, batchLabel: String, progress: @escaping Progress
+    ) async throws -> [Int: [DynamicMatch?]] {
         guard rows > 0, cols > 0, cells.count == rows * cols, !features.isEmpty else {
             throw DynamicMosaicError.invalidFeatures
         }
-        await progress("Suche Basiskacheln...", 0, rows * cols)
-        var baseIDs = [String](repeating: "", count: rows * cols)
-        var baseCosts = [Double](repeating: 0, count: rows * cols)
-        try await withThrowingTaskGroup(of: (Int, [(String, Float)]).self) { group in
-            for row in 0..<rows {
-                group.addTask {
-                    try Task.checkCancellation()
-                    var matches: [(String, Float)] = []
-                    for col in 0..<cols {
-                        guard let match = bestMatch(cells[row * cols + col], features: features, span: 1) else {
-                            throw DynamicMosaicError.invalidFeatures
-                        }
-                        matches.append(match)
-                    }
-                    return (row, matches)
-                }
-            }
-            var done = 0
-            for try await (row, matches) in group {
-                for col in 0..<cols {
-                    baseIDs[row * cols + col] = matches[col].0
-                    baseCosts[row * cols + col] = Double(matches[col].1)
-                }
-                done += cols
-                await progress("Suche Basiskacheln...", done, rows * cols)
-            }
-        }
-        let prefix = prefixSums(baseCosts, rows: rows, cols: cols)
-        var candidates: [DynamicTile] = []
-        for span in tileSpans where span > 1 && span <= rows && span <= cols {
+        var allMatches = previous
+        for span in spans {
             let origins = Array(stride(from: 0, through: rows - span, by: strideInCells))
             let columnOrigins = Array(stride(from: 0, through: cols - span, by: strideInCells))
             let count = origins.count * columnOrigins.count
-            await progress("Suche Kacheln der Größe \(span)×\(span)...", 0, count)
-            try await withThrowingTaskGroup(of: [DynamicTile].self) { group in
-                for row in origins {
+            var best = previous[span] ?? [DynamicMatch?](repeating: nil, count: count)
+            guard best.count == count else { throw DynamicMosaicError.invalidFeatures }
+            let status = "Suche Kacheln: \(span * basePixels) px \(batchLabel)"
+            await progress(status, 0, count)
+            try await withThrowingTaskGroup(of: (Int, [DynamicMatch]).self) { group in
+                for (rowIndex, row) in origins.enumerated() {
                     group.addTask {
                         try Task.checkCancellation()
-                        var result: [DynamicTile] = []
+                        var result: [DynamicMatch] = []
                         for col in columnOrigins {
-                            let target = vector(cells: cells, row: row, col: col, span: span, cols: cols)
+                            let target = span == 1 ? cells[row * cols + col]
+                                : vector(cells: cells, row: row, col: col, span: span, cols: cols)
                             guard let match = bestMatch(target, features: features, span: span) else {
                                 throw DynamicMosaicError.invalidFeatures
                             }
-                            let gain = baseline(prefix, row: row, col: col, span: span, cols: cols) - Double(match.1)
-                            if gain > 0 {
-                                result.append(DynamicTile(row: row, col: col, span: span, assetID: match.0, gain: gain))
-                            }
+                            result.append(match)
                         }
-                        return result
+                        return (rowIndex, result)
                     }
                 }
                 var done = 0
-                for try await found in group {
-                    candidates.append(contentsOf: found)
+                for try await (rowIndex, found) in group {
+                    for (colIndex, match) in found.enumerated() {
+                        let index = rowIndex * columnOrigins.count + colIndex
+                        if best[index].map({ match.sse < $0.sse }) ?? true { best[index] = match }
+                    }
                     done += columnOrigins.count
-                    await progress("Suche Kacheln der Größe \(span)×\(span)...", done, count)
+                    await progress(status, done, count)
+                }
+            }
+            allMatches[span] = best
+        }
+        return allMatches
+    }
+
+    @concurrent
+    static func finishPlan(
+        matches: [Int: [DynamicMatch?]], rows: Int, cols: Int, spans: [Int], progress: @escaping Progress
+    ) async throws -> [DynamicTile] {
+        guard let base = matches[1], base.count == rows * cols, base.allSatisfy({ $0 != nil }) else {
+            throw DynamicMosaicError.invalidFeatures
+        }
+        let baseMatches = base.compactMap { $0 }
+        let prefix = prefixSums(baseMatches.map { Double($0.sse) }, rows: rows, cols: cols)
+        var candidates: [DynamicTile] = []
+        for span in spans where span > 1 {
+            let origins = Array(stride(from: 0, through: rows - span, by: strideInCells))
+            let columnOrigins = Array(stride(from: 0, through: cols - span, by: strideInCells))
+            guard let found = matches[span], found.count == origins.count * columnOrigins.count else {
+                throw DynamicMosaicError.invalidFeatures
+            }
+            for (rowIndex, row) in origins.enumerated() {
+                for (colIndex, col) in columnOrigins.enumerated() {
+                    guard let match = found[rowIndex * columnOrigins.count + colIndex] else {
+                        throw DynamicMosaicError.invalidFeatures
+                    }
+                    let gain = baseline(prefix, row: row, col: col, span: span, cols: cols) - Double(match.sse)
+                    if gain > 0 {
+                        candidates.append(DynamicTile(row: row, col: col, span: span, assetID: match.sampleID.assetID,
+                                                      sampleIndex: match.sampleID.index, gain: gain))
+                    }
                 }
             }
         }
@@ -281,8 +362,9 @@ nonisolated enum DynamicMosaic {
         }
         var result = selected
         for index in covered.indices where !covered[index] {
-            guard !baseIDs[index].isEmpty else { throw DynamicMosaicError.invalidTiling }
-            result.append(DynamicTile(row: index / cols, col: index % cols, span: 1, assetID: baseIDs[index], gain: 0))
+            let id = baseMatches[index].sampleID
+            result.append(DynamicTile(row: index / cols, col: index % cols, span: 1, assetID: id.assetID,
+                                      sampleIndex: id.index, gain: 0))
             covered[index] = true
         }
         guard covered.allSatisfy({ $0 }) else { throw DynamicMosaicError.invalidTiling }
@@ -412,32 +494,14 @@ nonisolated enum DynamicMosaic {
         return selected.map { tiles[$0] }
     }
 
-    static func loadImage(asset: PHAsset, size: Int) -> CGImage? {
-        let options = PHImageRequestOptions()
-        options.isSynchronous = true
-        options.deliveryMode = .highQualityFormat
-        options.isNetworkAccessAllowed = true
-        let targetSize = CGSize(width: size, height: size)
-        var result: CGImage?
-        PHImageManager.default().requestImage(for: asset, targetSize: targetSize, contentMode: .aspectFill, options: options) { image, _ in
-            #if os(macOS)
-            var rect = CGRect(origin: .zero, size: targetSize)
-            result = image?.cgImage(forProposedRect: &rect, context: nil, hints: nil)
-            #else
-            result = image?.cgImage
-            #endif
-        }
-        return result
-    }
-
-    static func render(tiles: [DynamicTile], images: [String: CGImage], rows: Int, cols: Int, tileSize: Int) throws -> CGImage {
+    static func render(tiles: [DynamicTile], images: [PhotoSampleID: CGImage], rows: Int, cols: Int, tileSize: Int) throws -> CGImage {
         guard let context = CGContext(
             data: nil, width: cols * tileSize, height: rows * tileSize, bitsPerComponent: 8,
             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { throw DynamicMosaicError.renderingFailed }
         for tile in tiles {
-            guard let image = images[tile.assetID] else { throw DynamicMosaicError.photoUnavailable }
+            guard let image = images[tile.sampleID] else { throw DynamicMosaicError.photoUnavailable }
             let rect = CGRect(
                 x: tile.col * tileSize, y: (rows - tile.row - tile.span) * tileSize,
                 width: tile.span * tileSize, height: tile.span * tileSize
