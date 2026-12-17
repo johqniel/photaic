@@ -3,6 +3,7 @@ import Photos
 import Combine
 import CoreGraphics
 import SwiftUI
+import Accelerate
 
 #if os(macOS)
 import AppKit
@@ -21,10 +22,14 @@ class MosaicEngine: ObservableObject {
     @Published var statusText: String = "Bereit für die Analyse"
     @Published var isProcessing: Bool = false
     @Published var galleryFeatures: [ImageFeature] = [] // Hier speichern wir alle Vektoren
-    @Published var mosaicImage: Image? = nil // Das fertige Mosaik für SwiftUI
+    @Published var mosaicImage: CGImage? = nil
 
     @Published var matchedTilesCount: Int = 0
     @Published var totalTilesCount: Int = 0
+
+    nonisolated private static func isMainThread() -> Bool {
+        Thread.isMainThread
+    }
 
     func startAnalysis() {
         isProcessing = true
@@ -203,16 +208,8 @@ class MosaicEngine: ObservableObject {
             if let finalCGImage = await buildMosaic(targetImage: targetCGImage,
                                                     analysis: self.galleryFeatures,
                                                     outputTileSize: outputTileSize) {
-                #if os(macOS)
-                let nsImage = NSImage(cgImage: finalCGImage, size: NSSize(width: finalCGImage.width, height: finalCGImage.height))
-                let swiftUIImage = Image(nsImage: nsImage)
-                #else
-                let uiImage = UIImage(cgImage: finalCGImage)
-                let swiftUIImage = Image(uiImage: uiImage)
-                #endif
-
                 await MainActor.run {
-                    self.mosaicImage = swiftUIImage
+                    self.mosaicImage = finalCGImage
                     self.statusText = "Mosaik fertig! (\(self.totalTilesCount) Kacheln)"
                     self.isProcessing = false
                 }
@@ -227,137 +224,162 @@ class MosaicEngine: ObservableObject {
 
     // MARK: - 4. Die eigentliche buildMosaic Logik
     private func buildMosaic(targetImage: CGImage,
-                             analysis: [ImageFeature],
-                             outputTileSize: Int = 64) async -> CGImage? {
-        guard !analysis.isEmpty else { return nil }
+                               analysis: [ImageFeature],
+                               outputTileSize: Int = 64) async -> CGImage? {
+          guard !analysis.isEmpty else { return nil }
 
-        // Jede Zelle im Zielbild entspricht der Analyse-Größe (8x8 Pixel)
-        let analysisSize = 8
-        let cols = targetImage.width / analysisSize
-        let rows = targetImage.height / analysisSize
-        let totalTiles = cols * rows
+          let analysisSize = 8
+          let cols = targetImage.width / analysisSize
+          let rows = targetImage.height / analysisSize
+          let totalTiles = cols * rows
 
+          guard cols > 0 && rows > 0 else { return nil }
 
+          let matchingStart = CFAbsoluteTimeGetCurrent()
+          print("MOSAIK: Zielbild \(targetImage.width)x\(targetImage.height), Raster \(cols)x\(rows), \(totalTiles) Kacheln, \(analysis.count) Vergleichsbilder.")
 
-        guard cols > 0 && rows > 0 else { return nil }
+          await MainActor.run {
+              self.totalTilesCount = totalTiles
+              self.matchedTilesCount = 0
+              self.statusText = "Suche passende Bilder: 0 / \(totalTiles) (Fortschritt pro Zeile)"
+          }
 
-        // Für die Progress bar:
+          var gridMatches = [[String]](repeating: [String](repeating: "", count: cols), count: rows)
+          var uniqueAssetIDs = Set<String>()
+          var processedCount = 0
+          var lastProgressLog = matchingStart
 
-        await MainActor.run{
-          self.totalTilesCount = totalTiles
-          self.matchedTilesCount = 0
-          self.statusText = "Suche passende Bilder 0 / \(totalTiles)"
-        }
+          print("MOSAIK: Starte \(rows) Aufgaben für das Matching.")
+          await withTaskGroup(of: (Int, [String], Set<String>).self) { group in
+              for row in 0..<rows {
+                  group.addTask {
+                      let rowStart = CFAbsoluteTimeGetCurrent()
+                      if row < 3 {
+                          print("MOSAIK: Zeile \(row + 1) gestartet, Hauptthread: \(Self.isMainThread()).")
+                      }
+                      var rowMatches = [String](repeating: "", count: cols)
+                      var rowUniqueIDs = Set<String>()
 
-        // 1. Für jede Grid-Zelle das beste Galerie-Bild (assetID) ermitteln
-        var gridMatches = [[String]](repeating: [String](repeating: "", count: cols), count: rows)
-        var uniqueAssetIDs = Set<String>()
-        var processedCount = 0
+                      for col in 0..<cols {
+                          if row == 0 && col == 0 {
+                              print("MOSAIK: Erste Kachel: Bildausschnitt erstellen.")
+                          }
+                          let cellRect = CGRect(
+                              x: col * analysisSize,
+                              y: row * analysisSize,
+                              width: analysisSize,
+                              height: analysisSize
+                          )
 
-        let updateStep = max(1,totalTiles / 100)
+                          if let cellCGImage = targetImage.cropping(to: cellRect) {
+                              if row == 0 && col == 0 {
+                                  print("MOSAIK: Erste Kachel: Pixel extrahieren.")
+                              }
+                              let cellVector = self.extractPixels(from: cellCGImage)
+                              if row == 0 && col == 0 {
+                                  print("MOSAIK: Erste Kachel: Vergleiche \(analysis.count) Bilder.")
+                              }
+                              if let bestID = self.findBestMatch(for: cellVector, in: analysis) {
+                                  rowMatches[col] = bestID
+                                  rowUniqueIDs.insert(bestID)
+                              }
+                              if row == 0 && col == 0 {
+                                  print("MOSAIK: Erste Kachel fertig nach \(String(format: "%.2f", CFAbsoluteTimeGetCurrent() - rowStart)) s.")
+                              }
+                          } else if row == 0 && col == 0 {
+                              print("MOSAIK: Erste Kachel konnte nicht ausgeschnitten werden.")
+                          }
+                      }
 
-        for row in 0..<rows {
-            for col in 0..<cols {
-                let cellRect = CGRect(
-                    x: col * analysisSize,
-                    y: row * analysisSize,
-                    width: analysisSize,
-                    height: analysisSize
-                )
-
-                if let cellCGImage = targetImage.cropping(to: cellRect) {
-                    let cellVector = extractPixels(from: cellCGImage)
-                    if let bestID = findBestMatch(for: cellVector, in: analysis) {
-                        gridMatches[row][col] = bestID
-                        uniqueAssetIDs.insert(bestID)
-                    }
-                }
-
-                // Process updates:
-
-                processedCount += 1
-
-              if processedCount % updateStep == 0 || processedCount == totalTiles {
-                let current = processedCount
-                await MainActor.run{
-                  self.matchedTilesCount = current
-                  self.statusText = "Suche passende Bilder: \(current) / \(totalTiles)"
-                }
+                      if row < 3 {
+                          print("MOSAIK: Zeile \(row + 1) fertig nach \(String(format: "%.2f", CFAbsoluteTimeGetCurrent() - rowStart)) s.")
+                      }
+                      return (row, rowMatches, rowUniqueIDs)
+                  }
               }
 
-            }
-        }
+              print("MOSAIK: Alle Aufgaben eingeplant; warte auf abgeschlossene Zeilen.")
+              for await (row, rowMatches, rowUniqueIDs) in group {
+                  gridMatches[row] = rowMatches
+                  uniqueAssetIDs.formUnion(rowUniqueIDs)
+                  processedCount += cols
 
+                  let now = CFAbsoluteTimeGetCurrent()
+                  if processedCount == cols || processedCount == totalTiles || now - lastProgressLog >= 5 {
+                      print("MOSAIK: \(processedCount) / \(totalTiles) Kacheln zugeordnet nach \(String(format: "%.2f", now - matchingStart)) s.")
+                      lastProgressLog = now
+                  }
+                  let current = processedCount
+                  await MainActor.run {
+                      self.matchedTilesCount = current
+                      self.statusText = "Suche passende Bilder: \(current) / \(totalTiles) (Fortschritt pro Zeile)"
+                  }
+              }
+          }
 
-        // Phase 2: Einzigartige Kacheln in hoher Auflösung laden
-        await MainActor.run {
-            self.statusText = "Lade \(uniqueAssetIDs.count) einzigartige Kachel-Bilder..."
-        }
+          // Phase 2: Einzigartige Kacheln in hoher Auflösung laden
+          print("MOSAIK: Matching abgeschlossen. Lade \(uniqueAssetIDs.count) einzigartige Kachel-Bilder.")
+          await MainActor.run {
+              self.statusText = "Lade \(uniqueAssetIDs.count) einzigartige Kachel-Bilder..."
+          }
 
-        // 2. Alle benötigten Galerie-Bilder einmalig in hoher Auflösung laden & cachen
-        let tileImages = loadTileImages(for: Array(uniqueAssetIDs), tileSize: outputTileSize)
+          let tileImages = loadTileImages(for: Array(uniqueAssetIDs), tileSize: outputTileSize)
 
-        // Phase 3: Gesamtbild zusammensetzen
-        await MainActor.run {
-            self.statusText = "Setze Mosaik zusammen..."
-        }
+          // Phase 3: Gesamtbild zusammensetzen
+          print("MOSAIK: \(tileImages.count) Kachel-Bilder geladen. Setze Mosaik zusammen.")
+          await MainActor.run {
+              self.statusText = "Setze Mosaik zusammen..."
+          }
 
-        // 3. Neues Gesamtbild aus den Kacheln zusammensetzen
-        let outputWidth = cols * outputTileSize
-        let outputHeight = rows * outputTileSize
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+          let outputWidth = cols * outputTileSize
+          let outputHeight = rows * outputTileSize
+          let colorSpace = CGColorSpaceCreateDeviceRGB()
 
-        guard let outputContext = CGContext(
-            data: nil,
-            width: outputWidth,
-            height: outputHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
+          guard let outputContext = CGContext(
+              data: nil,
+              width: outputWidth,
+              height: outputHeight,
+              bitsPerComponent: 8,
+              bytesPerRow: 0,
+              space: colorSpace,
+              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+          ) else {
+              return nil
+          }
 
-        for row in 0..<rows {
-            for col in 0..<cols {
-                let assetID = gridMatches[row][col]
-                guard let tileCGImage = tileImages[assetID] else { continue }
+          for row in 0..<rows {
+              for col in 0..<cols {
+                  let assetID = gridMatches[row][col]
+                  guard let tileCGImage = tileImages[assetID] else { continue }
 
-                // CoreGraphics hat den Ursprung (0,0) unten links -> Y-Achse umkehren,
-                // damit das Bild nicht auf dem Kopf steht
-                let flippedRow = (rows - 1) - row
-                let drawRect = CGRect(
-                    x: col * outputTileSize,
-                    y: flippedRow * outputTileSize,
-                    width: outputTileSize,
-                    height: outputTileSize
-                )
+                  let flippedRow = (rows - 1) - row
+                  let drawRect = CGRect(
+                      x: col * outputTileSize,
+                      y: flippedRow * outputTileSize,
+                      width: outputTileSize,
+                      height: outputTileSize
+                  )
 
-                outputContext.draw(tileCGImage, in: drawRect)
-            }
-        }
+                  outputContext.draw(tileCGImage, in: drawRect)
+              }
+          }
 
-        return outputContext.makeImage()
-    }
+          return outputContext.makeImage()
+      }
 
     // MARK: - Hilfsfunktionen für Matching & Laden
     private func findBestMatch(for targetVector: [Float], in analysis: [ImageFeature]) -> String? {
         var bestID: String?
         var minDistance: Float = .infinity
+        let count = vDSP_Length(targetVector.count)
 
         for feature in analysis {
             let candidate = feature.featureVector
             guard candidate.count == targetVector.count else { continue }
 
-            // Quadratische euklidische Distanz über alle 192 RGB-Werte
+            // Hardware-beschleunigte SIMD-Distanzberechnung
             var distance: Float = 0
-            for i in 0..<targetVector.count {
-                let diff = targetVector[i] - candidate[i]
-                distance += diff * diff
-                // Abbruch-Optimierung, falls bereits schlechter als der bisherige Bestwert
-                if distance >= minDistance { break }
-            }
+            vDSP_distancesq(targetVector, 1, candidate, 1, &distance, count)
 
             if distance < minDistance {
                 minDistance = distance

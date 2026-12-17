@@ -1,11 +1,17 @@
 import SwiftUI
 import PhotosUI
+import ImageIO
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @StateObject private var engine = MosaicEngine()
     @State private var selectedItem: PhotosPickerItem? = nil
     @State private var selectedImage: Image? = nil
     @State private var selectedImageData: Data? = nil // Speichert die Bilddaten für buildMosaic
+    @State private var exportDocument: MosaicDocument?
+    @State private var isExporting = false
+    @State private var exportError = ""
+    @State private var showExportError = false
 
     // Raster-Layout für unsere Preview-Bilder
     let columns = [GridItem(.adaptive(minimum: 70))]
@@ -109,13 +115,18 @@ struct ContentView: View {
 
             // --- FERTIGES MOSAIK ---
             if let mosaic = engine.mosaicImage {
-                mosaic
+                Image(decorative: mosaic, scale: 1)
                     .resizable()
                     .scaledToFit()
                     .frame(maxHeight: 350)
                     .cornerRadius(12)
                     .shadow(radius: 5)
                     .padding(.horizontal)
+
+                Button("Mosaik als PNG exportieren") {
+                    exportDocument = MosaicDocument(image: mosaic)
+                    isExporting = true
+                }
             }
 
             // --- DIE 8x8 VEKTOR-VORSCHAU ---
@@ -132,6 +143,57 @@ struct ContentView: View {
 
             Spacer()
         }
+        .fileExporter(
+            isPresented: $isExporting,
+            document: exportDocument,
+            contentType: .png,
+            defaultFilename: "Photaic-Mosaik"
+        ) { result in
+            if case .failure(let error) = result {
+                exportError = error.localizedDescription
+                showExportError = true
+            }
+        }
+        .alert("Export fehlgeschlagen", isPresented: $showExportError) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(exportError)
+        }
+    }
+}
+
+struct MosaicDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.png] }
+
+    let image: CGImage
+
+    init(image: CGImage) {
+        self.image = image
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        self.image = image
+    }
+
+    func pngData() throws -> Data {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return data as Data
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: try pngData())
     }
 }
 
