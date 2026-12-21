@@ -21,6 +21,8 @@ struct ContentView: View {
     @State private var useEachPhotoOnce = false
     @State private var uniqueStrategy = UniqueAssignmentStrategy.ranked
     @State private var searchStride = 1
+    @State private var increaseOutputResolution = false
+    @State private var outputScaleFactor = 2
 
     private var scanSettings: PhotoScanSettings {
         PhotoScanSettings(photoLimit: photoLimit, sampler: sampler, blackAndWhite: blackAndWhite)
@@ -28,6 +30,10 @@ struct ContentView: View {
 
     private var hasCurrentScan: Bool {
         engine.scanSettings == scanSettings && !engine.galleryFeatures.isEmpty
+    }
+
+    private var outputScale: Int {
+        increaseOutputResolution ? outputScaleFactor : 1
     }
 
     // Raster-Layout für unsere Preview-Bilder
@@ -79,7 +85,7 @@ struct ContentView: View {
 
                         // Falls die Galerie schon gescannt wurde, direkt Mosaik bauen
                         if hasCurrentScan {
-                            engine.generateMosaic(from: data, algorithm: algorithm,
+                            engine.generateMosaic(from: data, outputScaleFactor: outputScale, algorithm: algorithm,
                                                   minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize,
                                                   uniqueStrategy: useEachPhotoOnce ? uniqueStrategy : nil,
                                                   searchStride: searchStride)
@@ -148,7 +154,7 @@ struct ContentView: View {
                 .onChange(of: maximumTileSize) { _, value in
                     if value < minimumTileSize { minimumTileSize = value }
                 }
-                Text("Kachelgrößen auf der Arbeitsfläche; große Kacheln werden nur verwendet, wenn sie hineinpassen.")
+                Text("Kachelgrößen beziehen sich auf Pixel des Originalbilds. Kleine Randstreifen werden bei Bedarf abgeschnitten; große Bilder benötigen mehr Zeit und Speicher.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 if useEachPhotoOnce {
@@ -159,6 +165,26 @@ struct ContentView: View {
                     .disabled(engine.isProcessing)
                 }
             }
+
+            VStack {
+                Toggle("Höhere Ausgabeauflösung", isOn: $increaseOutputResolution)
+                if increaseOutputResolution {
+                    HStack {
+                        Text("Auflösungsfaktor")
+                        TextField("Faktor", value: $outputScaleFactor, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 100)
+                    }
+                    Text("Skaliert Breite und Höhe der Ausgabe. Eine Standardkachel hat 64 × 64 Pixel; Faktor 3 ergibt 192 × 192 Pixel. Höhere Faktoren benötigen deutlich mehr Speicher. Die Details hängen von der Auflösung der Fotos ab.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    if outputScaleFactor <= 0 {
+                        Text("Bitte einen positiven ganzzahligen Faktor eingeben.")
+                            .font(.caption)
+                    }
+                }
+            }
+            .disabled(engine.isProcessing)
 
             if engine.scanSettings != nil && !hasCurrentScan {
                 Text("Für die geänderten Foto-Einstellungen die Galerie erneut scannen.")
@@ -212,7 +238,7 @@ struct ContentView: View {
                 // Erscheint, sobald Bild gewählt UND Galerie analysiert wurde
                 if let selectedImageData, hasCurrentScan {
                     Button(action: {
-                        engine.generateMosaic(from: selectedImageData, algorithm: algorithm,
+                        engine.generateMosaic(from: selectedImageData, outputScaleFactor: outputScale, algorithm: algorithm,
                                               minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize,
                                               uniqueStrategy: useEachPhotoOnce ? uniqueStrategy : nil,
                                               searchStride: searchStride)
@@ -224,7 +250,7 @@ struct ContentView: View {
                             .foregroundColor(.white)
                             .cornerRadius(10)
                     }
-                    .disabled(engine.isProcessing)
+                    .disabled(engine.isProcessing || outputScale <= 0)
                 }
             }
 

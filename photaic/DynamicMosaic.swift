@@ -94,6 +94,7 @@ nonisolated struct DynamicWorkEstimate: Sendable {
 
 nonisolated enum DynamicMosaicError: LocalizedError {
     case invalidImage
+    case imageSmallerThanTile
     case grayscaleFailed
     case photoUnavailable
     case invalidFeatures
@@ -103,6 +104,7 @@ nonisolated enum DynamicMosaicError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidImage: return "Das Zielbild konnte nicht verarbeitet werden."
+        case .imageSmallerThanTile: return "Das Zielbild ist kleiner als die gewählte kleinste Kachel."
         case .grayscaleFailed: return "Das Zielbild konnte nicht in Schwarz-Weiß umgewandelt werden."
         case .photoUnavailable: return "Ein benötigtes Galeriebild konnte nicht geladen werden."
         case .invalidFeatures: return "Die Bildmerkmale konnten nicht berechnet werden."
@@ -119,7 +121,6 @@ nonisolated enum DynamicMosaic {
     static let availableSizes = [8, 16, 32, 64, 128, 256, 512, 1024]
     static let strideInCells = 1
     static let exactSolverClusterLimit = 25
-    static let maximumCanvasPixels = 768
 
     typealias Progress = @MainActor @Sendable (String, Int, Int) -> Void
     typealias OverallProgress = @MainActor @Sendable (String, Int, Int, Double) -> Void
@@ -143,18 +144,15 @@ nonisolated enum DynamicMosaic {
             throw DynamicMosaicError.invalidFeatures
         }
         let (rows, cols) = gridSize(width: target.width, height: target.height,
-                                    minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize)
+                                    minimumTileSize: minimumTileSize)
+        guard rows > 0, cols > 0 else { throw DynamicMosaicError.imageSmallerThanTile }
+        _ = try MosaicOutput.dimensions(rows: rows, cols: cols, tileSize: outputTileSize)
         let spans = spans(minimum: minimumTileSize, maximum: maximumTileSize, rows: rows, cols: cols)
         let photoCount = Set(assetIDs).count
         if uniqueStrategy != nil, photoCount < rows * cols {
             throw UniqueMosaicError.insufficientPhotosForWorstCase(required: rows * cols, available: photoCount)
         }
-        let width = cols * baseFeatureDim
-        let height = rows * baseFeatureDim
-        guard let targetPixels = pixels(from: target, width: width, height: height) else {
-            throw DynamicMosaicError.invalidImage
-        }
-        let targetCells = cells(from: targetPixels, cols: cols, rows: rows, cellDim: baseFeatureDim)
+        let targetCells = try targetCells(from: target, rows: rows, cols: cols, minimumTileSize: minimumTileSize)
 
         await progress("Lade Galerie-Daten...", 0, 0, 0.02)
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: assetIDs, options: nil)
@@ -313,13 +311,20 @@ nonisolated enum DynamicMosaic {
         }.map { $0 / minimum }
     }
 
-    static func gridSize(width: Int, height: Int, minimumTileSize: Int, maximumTileSize: Int) -> (rows: Int, cols: Int) {
-        let canvasLimit = max(maximumCanvasPixels, maximumTileSize)
-        let scale = min(1.0, Double(canvasLimit) / Double(max(width, height)))
-        return (
-            max(1, Int((Double(height) * scale / Double(minimumTileSize)).rounded())),
-            max(1, Int((Double(width) * scale / Double(minimumTileSize)).rounded()))
-        )
+    static func gridSize(width: Int, height: Int, minimumTileSize: Int) -> (rows: Int, cols: Int) {
+        (height / minimumTileSize, width / minimumTileSize)
+    }
+
+    static func targetCells(from image: CGImage, rows: Int, cols: Int, minimumTileSize: Int) throws -> [[Float]] {
+        let cropWidth = cols * minimumTileSize
+        let cropHeight = rows * minimumTileSize
+        let rect = CGRect(x: (image.width - cropWidth) / 2, y: (image.height - cropHeight) / 2,
+                          width: cropWidth, height: cropHeight)
+        guard let cropped = image.cropping(to: rect),
+              let rgb = pixels(from: cropped, width: cols * baseFeatureDim, height: rows * baseFeatureDim) else {
+            throw DynamicMosaicError.invalidImage
+        }
+        return cells(from: rgb, cols: cols, rows: rows, cellDim: baseFeatureDim)
     }
 
     @concurrent
@@ -665,8 +670,9 @@ nonisolated enum DynamicMosaic {
     }
 
     static func render(tiles: [DynamicTile], images: [PhotoSampleID: CGImage], rows: Int, cols: Int, tileSize: Int) throws -> CGImage {
+        let size = try MosaicOutput.dimensions(rows: rows, cols: cols, tileSize: tileSize)
         guard let context = CGContext(
-            data: nil, width: cols * tileSize, height: rows * tileSize, bitsPerComponent: 8,
+            data: nil, width: size.width, height: size.height, bitsPerComponent: 8,
             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { throw DynamicMosaicError.renderingFailed }

@@ -19,10 +19,131 @@ private final class ScoreProgressLog {
 
 struct photaicTests {
 
-    @Test func dynamicPreflightGridMatchesScaledCanvas() {
-        let grid = DynamicMosaic.gridSize(width: 1024, height: 1536, minimumTileSize: 32, maximumTileSize: 256)
-        #expect(grid.rows == 24)
-        #expect(grid.cols == 16)
+    @Test func outputScaleValidatesFactorAndImageDimensions() throws {
+        #expect(try MosaicOutput.tileSize(base: 8, factor: 1) == 8)
+        #expect(try MosaicOutput.tileSize(base: 8, factor: 3) == 24)
+        #expect(throws: MosaicOutputError.self) { try MosaicOutput.tileSize(base: 8, factor: 0) }
+        #expect(throws: MosaicOutputError.self) { try MosaicOutput.tileSize(base: 8, factor: -1) }
+        #expect(throws: MosaicOutputError.self) { try MosaicOutput.tileSize(base: 64, factor: Int.max) }
+        #expect(throws: MosaicOutputError.self) { try MosaicOutput.dimensions(rows: 2, cols: Int.max, tileSize: 24) }
+        #expect(throws: MosaicOutputError.self) { try MosaicOutput.dimensions(rows: Int.max / 8, cols: 1, tileSize: 4) }
+        #expect(throws: MosaicOutputError.self) {
+            try MosaicOutput.dimensions(rows: 1, cols: 1, tileSize: 24, maximumBytes: 24 * 24 * 4 - 1)
+        }
+        let fits = try MosaicOutput.dimensions(rows: 1, cols: 1, tileSize: 24, maximumBytes: 24 * 24 * 4)
+        #expect(fits.width == 24 && fits.height == 24)
+    }
+
+    @Test func higherResolutionRendersAndExportsBothMosaicModes() async throws {
+        let context = try #require(CGContext(
+            data: nil, width: 48, height: 48, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 48, height: 48))
+        context.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 2, y: 2, width: 1, height: 1))
+        let image = try #require(context.makeImage())
+        let id = PhotoSampleID(assetID: "photo", index: 0)
+        let size = try MosaicOutput.tileSize(base: 8, factor: 3)
+
+        let uniform = try #require(await MosaicEngine.renderUniform(
+            gridMatches: [[id, id]], tileImages: [id: image], rows: 1, cols: 2, outputTileSize: size
+        ) { _, _ in })
+        #expect(uniform.width == 48 && uniform.height == 24)
+
+        let dynamic = try DynamicMosaic.render(
+            tiles: [DynamicTile(row: 0, col: 0, span: 2, assetID: "photo", gain: 0)],
+            images: [id: image], rows: 2, cols: 2, tileSize: size
+        )
+        #expect(dynamic.width == 48 && dynamic.height == 48)
+        let pixels = try #require(DynamicMosaic.pixels(from: dynamic, width: 48, height: 48))
+        #expect(stride(from: 0, to: pixels.count, by: 3).contains { pixels[$0] < 0.1 && pixels[$0 + 2] > 0.9 })
+
+        let data = try MosaicDocument(image: uniform).pngData()
+        let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+        let exported = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        #expect(exported.width == 48 && exported.height == 24)
+    }
+
+    @Test func dynamicGridUsesOriginalDimensions() {
+        let grid = DynamicMosaic.gridSize(width: 1024, height: 1536, minimumTileSize: 32)
+        #expect(grid.rows == 48)
+        #expect(grid.cols == 32)
+    }
+
+    @Test func dynamicEightPixelCellsMatchOriginalPixels() throws {
+        let width = 17
+        let height = 19
+        let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                bytes[i] = UInt8((x * 13 + y * 7) % 256)
+                bytes[i + 1] = UInt8((x * 3 + y * 11) % 256)
+                bytes[i + 2] = UInt8((x * 19 + y * 5) % 256)
+                bytes[i + 3] = 255
+            }
+        }
+        let provider = try #require(CGDataProvider(data: Data(bytes) as CFData))
+        let image = try #require(CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+            space: colorSpace, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue |
+                                                       CGBitmapInfo.byteOrder32Big.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        ))
+        let grid = DynamicMosaic.gridSize(width: width, height: height, minimumTileSize: 8)
+        let cells = try DynamicMosaic.targetCells(from: image, rows: grid.rows, cols: grid.cols, minimumTileSize: 8)
+        #expect(cells.count == 4)
+        for row in 0..<grid.rows {
+            for col in 0..<grid.cols {
+                for y in 0..<8 {
+                    for x in 0..<8 {
+                        let source = ((1 + row * 8 + y) * width + col * 8 + x) * 4
+                        let feature = (y * 8 + x) * 3
+                        for channel in 0..<3 {
+                            #expect(abs(cells[row * grid.cols + col][feature + channel] -
+                                        Float(bytes[source + channel]) / 255) < 0.0001)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func dynamicTargetDecodingKeepsFullResolutionAndOrientation() async throws {
+        let context = try #require(CGContext(
+            data: nil, width: 801, height: 807, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let image = try #require(context.makeImage())
+        let png = try MosaicDocument(image: image).pngData()
+        let original = try await MosaicEngine.prepareTarget(from: png, algorithm: .dynamic, blackAndWhite: false)
+        #expect(original.width == 801 && original.height == 807)
+
+        let jpeg = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(jpeg, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        #expect(CGImageDestinationFinalize(destination))
+        let rotated = try await MosaicEngine.prepareTarget(from: jpeg as Data, algorithm: .dynamic, blackAndWhite: false)
+        #expect(rotated.width == 807 && rotated.height == 801)
+    }
+
+    @Test func dynamicRejectsTargetSmallerThanMinimumTile() async throws {
+        let context = try #require(CGContext(
+            data: nil, width: 7, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let image = try #require(context.makeImage())
+        do {
+            _ = try await DynamicMosaic.build(
+                target: image, assetIDs: ["photo"], sampler: .standard, blackAndWhite: false,
+                uniqueStrategy: nil, searchStride: 1, minimumTileSize: 8, maximumTileSize: 8, outputTileSize: 64
+            ) { _, _, _, _ in }
+            Issue.record("Expected an image-smaller-than-tile error")
+        } catch DynamicMosaicError.imageSmallerThanTile {
+        }
     }
 
     @Test @MainActor func dynamicWorstCaseShortageStopsBeforeMatching() async throws {

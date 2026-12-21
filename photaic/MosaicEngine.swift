@@ -28,7 +28,45 @@ nonisolated enum MosaicAlgorithm: Sendable {
     case dynamic
 }
 
+nonisolated enum MosaicOutputError: LocalizedError {
+    case invalidScale
+    case imageTooLarge
+    case imageExceedsMemory
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidScale: return "Bitte einen positiven ganzzahligen Auflösungsfaktor eingeben."
+        case .imageTooLarge: return "Die gewählte Ausgabeauflösung ist zu groß."
+        case .imageExceedsMemory: return "Das Ausgabebild allein würde mehr Arbeitsspeicher benötigen als auf diesem Gerät vorhanden ist. Bitte einen kleineren Faktor oder eine größere kleinste Kachel wählen."
+        }
+    }
+}
+
+nonisolated enum MosaicOutput {
+    static func tileSize(base: Int, factor: Int) throws -> Int {
+        guard base > 0, factor > 0 else { throw MosaicOutputError.invalidScale }
+        let (size, overflow) = base.multipliedReportingOverflow(by: factor)
+        guard !overflow else { throw MosaicOutputError.imageTooLarge }
+        return size
+    }
+
+    static func dimensions(rows: Int, cols: Int, tileSize: Int,
+                           maximumBytes: UInt64? = nil) throws -> (width: Int, height: Int) {
+        guard rows > 0, cols > 0, tileSize > 0 else { throw DynamicMosaicError.invalidImage }
+        let (width, widthOverflow) = cols.multipliedReportingOverflow(by: tileSize)
+        let (height, heightOverflow) = rows.multipliedReportingOverflow(by: tileSize)
+        let (bytesPerRow, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        let (imageBytes, imageOverflow) = bytesPerRow.multipliedReportingOverflow(by: height)
+        guard !widthOverflow, !heightOverflow, !rowOverflow, !imageOverflow else {
+            throw MosaicOutputError.imageTooLarge
+        }
+        if let maximumBytes, UInt64(imageBytes) > maximumBytes { throw MosaicOutputError.imageExceedsMemory }
+        return (width, height)
+    }
+}
+
 class MosaicEngine: ObservableObject {
+    static let defaultOutputTileSize = 64
 
     @Published var statusText: String = "Bereit für die Analyse"
     @Published var isProcessing: Bool = false
@@ -184,11 +222,19 @@ class MosaicEngine: ObservableObject {
     }
 
     // MARK: - 3. Mosaik-Erstellung starten (aus ContentView aufrufbar mit `Data` vom PhotosPicker)
-    func generateMosaic(from targetImageData: Data, outputTileSize: Int = 64, algorithm: MosaicAlgorithm = .uniform,
+    func generateMosaic(from targetImageData: Data, outputTileSize: Int = defaultOutputTileSize,
+                        outputScaleFactor: Int = 1, algorithm: MosaicAlgorithm = .uniform,
                         minimumTileSize: Int = 32, maximumTileSize: Int = 256,
                         uniqueStrategy: UniqueAssignmentStrategy? = nil, searchStride: Int = 1) {
         guard !galleryFeatures.isEmpty, let scanSettings else {
             statusText = "Bitte zuerst die Galerie analysieren!"
+            return
+        }
+        let scaledTileSize: Int
+        do {
+            scaledTileSize = try MosaicOutput.tileSize(base: outputTileSize, factor: outputScaleFactor)
+        } catch {
+            statusText = error.localizedDescription
             return
         }
 
@@ -204,8 +250,7 @@ class MosaicEngine: ObservableObject {
             let matchingTarget: CGImage
             do {
                 matchingTarget = try await Self.prepareTarget(
-                    from: targetImageData, algorithm: algorithm, maximumTileSize: maximumTileSize,
-                    blackAndWhite: scanSettings.blackAndWhite
+                    from: targetImageData, algorithm: algorithm, blackAndWhite: scanSettings.blackAndWhite
                 )
             } catch {
                 self.statusText = error.localizedDescription
@@ -214,26 +259,42 @@ class MosaicEngine: ObservableObject {
             }
             self.statusText = "Berechne Raster..."
             self.overallProgress = 0.01
+            let rows: Int
+            let cols: Int
+            if algorithm == .dynamic {
+                guard DynamicMosaic.availableSizes.contains(minimumTileSize),
+                      DynamicMosaic.availableSizes.contains(maximumTileSize),
+                      minimumTileSize <= maximumTileSize else {
+                    self.reportMosaicError(DynamicMosaicError.invalidFeatures)
+                    self.isProcessing = false
+                    return
+                }
+                (rows, cols) = DynamicMosaic.gridSize(
+                    width: matchingTarget.width, height: matchingTarget.height,
+                    minimumTileSize: minimumTileSize
+                )
+                guard rows > 0, cols > 0 else {
+                    self.reportMosaicError(DynamicMosaicError.imageSmallerThanTile)
+                    self.isProcessing = false
+                    return
+                }
+            } else {
+                rows = matchingTarget.height / 8
+                cols = matchingTarget.width / 8
+            }
+            do {
+                _ = try MosaicOutput.dimensions(
+                    rows: rows, cols: cols, tileSize: scaledTileSize,
+                    maximumBytes: outputScaleFactor > 1 || algorithm == .dynamic
+                        ? ProcessInfo.processInfo.physicalMemory : nil
+                )
+            } catch {
+                self.reportMosaicError(error)
+                self.isProcessing = false
+                return
+            }
             if uniqueStrategy != nil {
                 let photoCount = Set(self.galleryFeatures.map(\.sampleID.assetID)).count
-                let rows: Int
-                let cols: Int
-                if algorithm == .dynamic {
-                    guard DynamicMosaic.availableSizes.contains(minimumTileSize),
-                          DynamicMosaic.availableSizes.contains(maximumTileSize),
-                          minimumTileSize <= maximumTileSize else {
-                        self.reportMosaicError(DynamicMosaicError.invalidFeatures)
-                        self.isProcessing = false
-                        return
-                    }
-                    (rows, cols) = DynamicMosaic.gridSize(
-                        width: matchingTarget.width, height: matchingTarget.height,
-                        minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize
-                    )
-                } else {
-                    rows = matchingTarget.height / 8
-                    cols = matchingTarget.width / 8
-                }
                 let required = rows * cols
                 if photoCount < required {
                     self.isProcessing = false
@@ -255,7 +316,7 @@ class MosaicEngine: ObservableObject {
                         searchStride: searchStride,
                         minimumTileSize: minimumTileSize,
                         maximumTileSize: maximumTileSize,
-                        outputTileSize: outputTileSize
+                        outputTileSize: scaledTileSize
                     ) { status, completed, total, overall in
                         self.statusText = status
                         self.matchedTilesCount = completed
@@ -277,7 +338,7 @@ class MosaicEngine: ObservableObject {
                                                             sampler: scanSettings.sampler,
                                                             blackAndWhite: scanSettings.blackAndWhite,
                                                             uniqueStrategy: uniqueStrategy,
-                                                            outputTileSize: outputTileSize) {
+                                                            outputTileSize: scaledTileSize) {
                     self.mosaicImage = finalCGImage
                     let tileCount = (matchingTarget.width / 8) * (matchingTarget.height / 8)
                     self.statusText = "Mosaik fertig! (\(tileCount) Kacheln)"
@@ -298,17 +359,21 @@ class MosaicEngine: ObservableObject {
     }
 
     @concurrent
-    private static func prepareTarget(from data: Data, algorithm: MosaicAlgorithm, maximumTileSize: Int,
-                                      blackAndWhite: Bool) async throws -> CGImage {
+    static func prepareTarget(from data: Data, algorithm: MosaicAlgorithm, blackAndWhite: Bool) async throws -> CGImage {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             throw DynamicMosaicError.invalidImage
         }
         let image: CGImage?
         if algorithm == .dynamic {
+            guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = properties[kCGImagePropertyPixelWidth] as? Int,
+                  let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0 else {
+                throw DynamicMosaicError.invalidImage
+            }
             image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: max(DynamicMosaic.maximumCanvasPixels, maximumTileSize)
+                kCGImageSourceThumbnailMaxPixelSize: max(width, height)
             ] as CFDictionary)
         } else {
             image = CGImageSourceCreateImageAtIndex(source, 0, nil)
