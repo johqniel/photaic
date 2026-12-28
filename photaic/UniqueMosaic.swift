@@ -122,7 +122,8 @@ nonisolated enum UniqueMosaic {
     static func dynamicPlan(
         cells: [[Float]], rows: Int, cols: Int, spans: [Int], matches: [Int: [[DynamicMatch]]],
         baseFeatures: [DynamicFeature], photoCount: Int, strategy: UniqueAssignmentStrategy,
-        stride: Int, findAvailable: @escaping FindAvailable, progress: @escaping DynamicMosaic.OverallProgress
+        stride: Int, bigTilePriority: BigTilePriority? = nil,
+        findAvailable: @escaping FindAvailable, progress: @escaping DynamicMosaic.OverallProgress
     ) async throws -> [DynamicTile] {
         guard let base = matches[1], base.count == rows * cols, base.allSatisfy({ !$0.isEmpty }) else {
             throw DynamicMosaicError.invalidFeatures
@@ -158,6 +159,70 @@ nonisolated enum UniqueMosaic {
         var used = Set<String>()
         var covered = [Bool](repeating: false, count: rows * cols)
         var tiles: [DynamicTile] = []
+        if let priority = bigTilePriority {
+            let specialSpans = spans.filter { $0 > 1 }.sorted(by: >).prefix(priority.largestTileCount)
+            await progress("Platziere große Kacheln mit Priorität...", 0, priority.placementCount * specialSpans.count, 0.82)
+            var placed = 0
+            for span in specialSpans {
+                let spanCandidates = candidates.filter { $0.span == span }
+                    .sorted {
+                        if $0.gain != $1.gain { return $0.gain > $1.gain }
+                        if $0.row != $1.row { return $0.row < $1.row }
+                        return $0.col < $1.col
+                    }
+                var spanPlaced = 0
+                for candidate in spanCandidates where spanPlaced < priority.placementCount {
+                    try Task.checkCancellation()
+                    var free = true
+                    for row in candidate.row..<(candidate.row + candidate.span) {
+                        for col in candidate.col..<(candidate.col + candidate.span) where covered[row * cols + col] {
+                            free = false
+                        }
+                    }
+                    guard free, used.count < photoCount else { continue }
+                    let match: DynamicMatch?
+                    switch strategy {
+                    case .ranked:
+                        if let available = candidate.matches.first(where: { !used.contains($0.sampleID.assetID) }) {
+                            match = available
+                        } else if candidate.matches.count < min(rankedLimit, photoCount) ||
+                                    Double(candidate.matches[candidate.matches.count - 1].sse) >= candidate.baseline {
+                            match = nil
+                        } else {
+                            let vector = DynamicMosaic.vector(
+                                cells: cells, row: candidate.row, col: candidate.col, span: candidate.span, cols: cols
+                            )
+                            match = try await findAvailable(vector, candidate.span, used)
+                        }
+                    case .sequential:
+                        if let best = candidate.matches.first, !used.contains(best.sampleID.assetID) {
+                            match = best
+                        } else {
+                            let vector = DynamicMosaic.vector(
+                                cells: cells, row: candidate.row, col: candidate.col, span: candidate.span, cols: cols
+                            )
+                            match = try await findAvailable(vector, candidate.span, used)
+                        }
+                    }
+                    if let match, candidate.baseline > Double(match.sse) {
+                        let id = match.sampleID
+                        tiles.append(DynamicTile(row: candidate.row, col: candidate.col, span: candidate.span,
+                                                 assetID: id.assetID, sampleIndex: id.index,
+                                                 gain: candidate.baseline - Double(match.sse)))
+                        used.insert(id.assetID)
+                        for row in candidate.row..<(candidate.row + candidate.span) {
+                            for col in candidate.col..<(candidate.col + candidate.span) {
+                                covered[row * cols + col] = true
+                            }
+                        }
+                        spanPlaced += 1
+                        placed += 1
+                    }
+                }
+                await progress("Platziere große Kacheln mit Priorität...", placed,
+                               priority.placementCount * specialSpans.count, 0.82)
+            }
+        }
         await progress("Wähle große Kacheln ohne Wiederholung...", 0, candidates.count, 0.85)
         for (index, candidate) in candidates.enumerated() {
             try Task.checkCancellation()

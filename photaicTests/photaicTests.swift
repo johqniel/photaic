@@ -306,6 +306,24 @@ struct photaicTests {
         }
     }
 
+    @Test func dynamicBigTilePriorityPreplacesLargestTilesBeforeRemainder() async throws {
+        let base = DynamicMatch(sampleID: PhotoSampleID(assetID: "base", index: 0), sse: 10)
+        let large = DynamicMatch(sampleID: PhotoSampleID(assetID: "large", index: 0), sse: 1)
+        let tiles = try await DynamicMosaic.finishPlan(
+            matches: [
+                1: Array(repeating: base, count: 16),
+                2: Array(repeating: large, count: 9),
+                4: Array(repeating: large, count: 1)
+            ],
+            rows: 4, cols: 4, spans: [1, 2, 4],
+            bigTilePriority: BigTilePriority(largestTileCount: 1, placementCount: 1)
+        ) { _, _, _ in }
+        let spanFour = tiles.filter { $0.span == 4 }
+        #expect(spanFour.count == 1)
+        #expect(spanFour[0].row == 0 && spanFour[0].col == 0)
+        #expect(tiles.count == 1)
+    }
+
     @Test func dynamicLargeTilesFallBackAfterTopEightAreUsed() async throws {
         let ids = (0..<9).map { String(format: "photo%02d", $0) }
         let options = ids.prefix(8).map { DynamicMatch(sampleID: PhotoSampleID(assetID: $0, index: 0), sse: 0) }

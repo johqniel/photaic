@@ -26,6 +26,7 @@ nonisolated struct PhotoScanSettings: Equatable, Sendable {
 nonisolated enum MosaicAlgorithm: Sendable {
     case uniform
     case dynamic
+    case bigTilePriority
 }
 
 nonisolated enum MosaicOutputError: LocalizedError {
@@ -225,7 +226,8 @@ class MosaicEngine: ObservableObject {
     func generateMosaic(from targetImageData: Data, outputTileSize: Int = defaultOutputTileSize,
                         outputScaleFactor: Int = 1, algorithm: MosaicAlgorithm = .uniform,
                         minimumTileSize: Int = 32, maximumTileSize: Int = 256,
-                        uniqueStrategy: UniqueAssignmentStrategy? = nil, searchStride: Int = 1) {
+                        uniqueStrategy: UniqueAssignmentStrategy? = nil, searchStride: Int = 1,
+                        bigTilePriority: BigTilePriority? = nil) {
         guard !galleryFeatures.isEmpty, let scanSettings else {
             statusText = "Bitte zuerst die Galerie analysieren!"
             return
@@ -261,7 +263,7 @@ class MosaicEngine: ObservableObject {
             self.overallProgress = 0.01
             let rows: Int
             let cols: Int
-            if algorithm == .dynamic {
+            if algorithm == .dynamic || algorithm == .bigTilePriority {
                 guard DynamicMosaic.availableSizes.contains(minimumTileSize),
                       DynamicMosaic.availableSizes.contains(maximumTileSize),
                       minimumTileSize <= maximumTileSize else {
@@ -285,7 +287,7 @@ class MosaicEngine: ObservableObject {
             do {
                 _ = try MosaicOutput.dimensions(
                     rows: rows, cols: cols, tileSize: scaledTileSize,
-                    maximumBytes: outputScaleFactor > 1 || algorithm == .dynamic
+                    maximumBytes: outputScaleFactor > 1 || algorithm == .dynamic || algorithm == .bigTilePriority
                         ? ProcessInfo.processInfo.physicalMemory : nil
                 )
             } catch {
@@ -298,14 +300,14 @@ class MosaicEngine: ObservableObject {
                 let required = rows * cols
                 if photoCount < required {
                     self.isProcessing = false
-                    let error = algorithm == .dynamic
+                    let error = algorithm == .dynamic || algorithm == .bigTilePriority
                         ? UniqueMosaicError.insufficientPhotosForWorstCase(required: required, available: photoCount)
                         : UniqueMosaicError.insufficientPhotos(required: required, available: photoCount)
                     self.reportMosaicError(error)
                     return
                 }
             }
-            if algorithm == .dynamic {
+            if algorithm == .dynamic || algorithm == .bigTilePriority {
                 do {
                     let result = try await DynamicMosaic.build(
                         target: matchingTarget,
@@ -313,6 +315,8 @@ class MosaicEngine: ObservableObject {
                         sampler: scanSettings.sampler,
                         blackAndWhite: scanSettings.blackAndWhite,
                         uniqueStrategy: uniqueStrategy,
+                        bigTilePriority: algorithm == .bigTilePriority
+                            ? bigTilePriority : nil,
                         searchStride: searchStride,
                         minimumTileSize: minimumTileSize,
                         maximumTileSize: maximumTileSize,
@@ -364,7 +368,7 @@ class MosaicEngine: ObservableObject {
             throw DynamicMosaicError.invalidImage
         }
         let image: CGImage?
-        if algorithm == .dynamic {
+        if algorithm == .dynamic || algorithm == .bigTilePriority {
             guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = properties[kCGImagePropertyPixelWidth] as? Int,
                   let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0 else {

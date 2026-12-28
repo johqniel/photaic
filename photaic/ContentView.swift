@@ -21,6 +21,8 @@ struct ContentView: View {
     @State private var useEachPhotoOnce = false
     @State private var uniqueStrategy = UniqueAssignmentStrategy.ranked
     @State private var searchStride = 1
+    @State private var biggestTileTypes = 1
+    @State private var bigTilePlacements = 1
     @State private var increaseOutputResolution = false
     @State private var outputScaleFactor = 2
 
@@ -34,6 +36,12 @@ struct ContentView: View {
 
     private var outputScale: Int {
         increaseOutputResolution ? outputScaleFactor : 1
+    }
+
+    private var availableBigTileTypes: Int {
+        max(1, DynamicMosaic.availableSizes.filter {
+            $0 >= minimumTileSize && $0 <= maximumTileSize
+        }.filter { $0 > minimumTileSize }.count)
     }
 
     // Raster-Layout für unsere Preview-Bilder
@@ -88,7 +96,10 @@ struct ContentView: View {
                             engine.generateMosaic(from: data, outputScaleFactor: outputScale, algorithm: algorithm,
                                                   minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize,
                                                   uniqueStrategy: useEachPhotoOnce ? uniqueStrategy : nil,
-                                                  searchStride: searchStride)
+                                                  searchStride: searchStride,
+                                                  bigTilePriority: algorithm == .bigTilePriority
+                                                    ? BigTilePriority(largestTileCount: biggestTileTypes,
+                                                                      placementCount: bigTilePlacements) : nil)
                         }
                     }
                 }
@@ -100,6 +111,7 @@ struct ContentView: View {
             Picker("Mosaik-Algorithmus", selection: $algorithm) {
                 Text("Gleichmäßiges Raster").tag(MosaicAlgorithm.uniform)
                 Text("Dynamische Größen").tag(MosaicAlgorithm.dynamic)
+                Text("Große Kacheln priorisieren").tag(MosaicAlgorithm.bigTilePriority)
             }
             .disabled(engine.isProcessing)
 
@@ -134,7 +146,7 @@ struct ContentView: View {
                     .font(.caption)
             }
 
-            if algorithm == .dynamic {
+            if algorithm == .dynamic || algorithm == .bigTilePriority {
                 VStack {
                     Picker("Kleinste Kachel", selection: $minimumTileSize) {
                         ForEach(DynamicMosaic.availableSizes, id: \.self) { size in
@@ -150,9 +162,26 @@ struct ContentView: View {
                 .disabled(engine.isProcessing)
                 .onChange(of: minimumTileSize) { _, value in
                     if value > maximumTileSize { maximumTileSize = value }
+                    if biggestTileTypes > availableBigTileTypes { biggestTileTypes = availableBigTileTypes }
                 }
                 .onChange(of: maximumTileSize) { _, value in
                     if value < minimumTileSize { minimumTileSize = value }
+                    if biggestTileTypes > availableBigTileTypes { biggestTileTypes = availableBigTileTypes }
+                }
+                if algorithm == .bigTilePriority {
+                    VStack {
+                        Picker("Anzahl der größten Kachelgrößen", selection: $biggestTileTypes) {
+                            ForEach(1...availableBigTileTypes, id: \.self) { count in
+                                Text("\(count)").tag(count)
+                            }
+                        }
+                        Stepper("Kacheln je Größe: \(bigTilePlacements)",
+                                value: $bigTilePlacements, in: 1...100)
+                        Text("Von der größten zur kleinsten Größe werden je \(bigTilePlacements) am besten passende Kacheln platziert. Danach läuft der normale Algorithmus auf den freien Zellen weiter.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .disabled(engine.isProcessing)
                 }
                 Text("Kachelgrößen beziehen sich auf Pixel des Originalbilds. Kleine Randstreifen werden bei Bedarf abgeschnitten; große Bilder benötigen mehr Zeit und Speicher.")
                     .font(.caption)
@@ -241,7 +270,10 @@ struct ContentView: View {
                         engine.generateMosaic(from: selectedImageData, outputScaleFactor: outputScale, algorithm: algorithm,
                                               minimumTileSize: minimumTileSize, maximumTileSize: maximumTileSize,
                                               uniqueStrategy: useEachPhotoOnce ? uniqueStrategy : nil,
-                                              searchStride: searchStride)
+                                              searchStride: searchStride,
+                                              bigTilePriority: algorithm == .bigTilePriority
+                                                ? BigTilePriority(largestTileCount: biggestTileTypes,
+                                                                  placementCount: bigTilePlacements) : nil)
                     }) {
                         Text("Mosaik erstellen")
                             .padding()

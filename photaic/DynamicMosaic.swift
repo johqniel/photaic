@@ -34,6 +34,16 @@ nonisolated struct DynamicTile: Sendable {
     }
 }
 
+nonisolated struct BigTilePriority: Sendable, Equatable {
+    let largestTileCount: Int
+    let placementCount: Int
+
+    init(largestTileCount: Int, placementCount: Int) {
+        self.largestTileCount = largestTileCount
+        self.placementCount = placementCount
+    }
+}
+
 nonisolated struct DynamicFeature: Sendable {
     let assetID: String
     let sampleIndex: Int
@@ -133,6 +143,7 @@ nonisolated enum DynamicMosaic {
         sampler: PhotoSamplerMode,
         blackAndWhite: Bool,
         uniqueStrategy: UniqueAssignmentStrategy?,
+        bigTilePriority: BigTilePriority? = nil,
         searchStride: Int,
         minimumTileSize: Int,
         maximumTileSize: Int,
@@ -140,7 +151,8 @@ nonisolated enum DynamicMosaic {
         progress: @escaping OverallProgress
     ) async throws -> CGImage {
         guard !assetIDs.isEmpty, outputTileSize > 0, (1...2).contains(searchStride), availableSizes.contains(minimumTileSize),
-              availableSizes.contains(maximumTileSize), minimumTileSize <= maximumTileSize else {
+              availableSizes.contains(maximumTileSize), minimumTileSize <= maximumTileSize,
+              bigTilePriority.map({ $0.largestTileCount > 0 && $0.placementCount > 0 }) ?? true else {
             throw DynamicMosaicError.invalidFeatures
         }
         let (rows, cols) = gridSize(width: target.width, height: target.height,
@@ -256,6 +268,7 @@ nonisolated enum DynamicMosaic {
             tiles = try await UniqueMosaic.dynamicPlan(
                 cells: targetCells, rows: rows, cols: cols, spans: spans, matches: uniqueMatches,
                 baseFeatures: baseFeatures, photoCount: assets.count, strategy: uniqueStrategy, stride: searchStride,
+                bigTilePriority: bigTilePriority,
                 findAvailable: { vector, span, used in
                     if availableSpans.contains(span) {
                         return UniqueMosaic.topMatches(
@@ -269,7 +282,8 @@ nonisolated enum DynamicMosaic {
                 }, progress: progress
             )
         } else {
-            tiles = try await finishPlan(matches: matches, rows: rows, cols: cols, spans: spans) { status, completed, total in
+            tiles = try await finishPlan(matches: matches, rows: rows, cols: cols, spans: spans,
+                                         bigTilePriority: bigTilePriority) { status, completed, total in
                 progress(status, completed, total, 0.85)
             }
         }
@@ -496,7 +510,8 @@ nonisolated enum DynamicMosaic {
 
     @concurrent
     static func finishPlan(
-        matches: [Int: [DynamicMatch?]], rows: Int, cols: Int, spans: [Int], progress: @escaping Progress
+        matches: [Int: [DynamicMatch?]], rows: Int, cols: Int, spans: [Int],
+        bigTilePriority: BigTilePriority? = nil, progress: @escaping Progress
     ) async throws -> [DynamicTile] {
         guard let base = matches[1], base.count == rows * cols, base.allSatisfy({ $0 != nil }) else {
             throw DynamicMosaicError.invalidFeatures
@@ -523,19 +538,61 @@ nonisolated enum DynamicMosaic {
                 }
             }
         }
-        await progress("Optimiere Kachelanordnung...", 0, 0)
-        let selected = select(candidates: candidates, rows: rows, cols: cols)
         var covered = [Bool](repeating: false, count: rows * cols)
+        var result: [DynamicTile] = []
+        if let priority = bigTilePriority {
+            await progress("Platziere große Kacheln mit Priorität...", 0, priority.placementCount * priority.largestTileCount)
+            let specialSpans = spans.filter { $0 > 1 }.sorted(by: >).prefix(priority.largestTileCount)
+            var placed = 0
+            for span in specialSpans {
+                let spanCandidates = candidates.filter { $0.span == span }.sorted {
+                    if $0.gain != $1.gain { return $0.gain > $1.gain }
+                    if $0.row != $1.row { return $0.row < $1.row }
+                    return $0.col < $1.col
+                }
+                var spanPlaced = 0
+                for tile in spanCandidates where spanPlaced < priority.placementCount {
+                        var overlapsPriority = false
+                        for row in tile.row..<(tile.row + tile.span) {
+                            for col in tile.col..<(tile.col + tile.span) where covered[row * cols + col] {
+                                overlapsPriority = true
+                            }
+                        }
+                    guard !overlapsPriority else { continue }
+                    result.append(tile)
+                    for row in tile.row..<(tile.row + tile.span) {
+                        for col in tile.col..<(tile.col + tile.span) { covered[row * cols + col] = true }
+                    }
+                    spanPlaced += 1
+                    placed += 1
+                }
+            }
+            await progress("Platziere große Kacheln mit Priorität...", placed,
+                           priority.placementCount * priority.largestTileCount)
+        }
+        await progress("Optimiere übrige Kachelanordnung...", 0, 0)
+        let remainingCandidates = candidates.filter { tile in
+            var free = true
+            for row in tile.row..<(tile.row + tile.span) {
+                for col in tile.col..<(tile.col + tile.span) where covered[row * cols + col] { free = false }
+            }
+            return free
+        }
+        let selected = select(candidates: remainingCandidates, rows: rows, cols: cols)
         for tile in selected {
+            var overlapsCovered = false
             for row in tile.row..<(tile.row + tile.span) {
                 for col in tile.col..<(tile.col + tile.span) {
                     let index = row * cols + col
-                    guard !covered[index] else { throw DynamicMosaicError.invalidTiling }
-                    covered[index] = true
+                    if covered[index] { overlapsCovered = true }
                 }
             }
+            guard !overlapsCovered else { continue }
+            result.append(tile)
+            for row in tile.row..<(tile.row + tile.span) {
+                for col in tile.col..<(tile.col + tile.span) { covered[row * cols + col] = true }
+            }
         }
-        var result = selected
         for index in covered.indices where !covered[index] {
             let id = baseMatches[index].sampleID
             result.append(DynamicTile(row: index / cols, col: index % cols, span: 1, assetID: id.assetID,
